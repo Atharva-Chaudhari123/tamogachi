@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">PetAgent</string>
+    <string name="accessibility_service_label">PetAgent Accessibility</string>
+    <string name="accessibility_service_description">Allows PetAgent to read on-screen UI elements and perform taps, swipes, text input, scrolling, and system navigation actions on your behalf.</string>
+</resources>

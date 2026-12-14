@@ -1,0 +1,36 @@
+package com.example.tamogachi.agent.action
+
+import com.example.tamogachi.agent.model.ActionResult
+
+/**
+ * Abstraction for all device-control actions PetAgent can execute.
+ *
+ * Future LLM planners and automation loops depend only on this interface,
+ * keeping Android AccessibilityService mechanics isolated behind it.
+ */
+interface ActionPerformer {
+    suspend fun performBack(): ActionResult
+    suspend fun performHome(): ActionResult
+    suspend fun performRecents(): ActionResult
+
+    /**
+     * Clicks the element at [index] from the latest compact screen snapshot,
+     * falling back to a coordinate tap at its center if direct Accessibility click fails.
+     */
+    suspend fun clickElementByIndex(index: Int): ActionResult
+
+    suspend fun tapAt(x: Float, y: Float): ActionResult
+
+    suspend fun swipe(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long = 300L
+    ): ActionResult
+
+    suspend fun typeText(text: String): ActionResult
+    suspend fun scrollForward(): ActionResult
+    suspend fun scrollBackward(): ActionResult
+    suspend fun openApp(packageName: String): ActionResult
+}
