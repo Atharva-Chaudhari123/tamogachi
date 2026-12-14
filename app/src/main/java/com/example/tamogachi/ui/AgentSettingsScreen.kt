@@ -59,6 +59,9 @@ fun AgentSettingsScreen(
     var apiKeyInput by remember { mutableStateOf("") }
     var modelNameInput by remember(settings.modelName) { mutableStateOf(settings.modelName) }
     var maxStepsInput by remember(settings.maxSteps) { mutableStateOf(settings.maxSteps.toString()) }
+    var confirmTimeoutInput by remember(settings.confirmationTimeoutSeconds) {
+        mutableStateOf(settings.confirmationTimeoutSeconds.toString())
+    }
     var sendScreenshots by remember(settings.sendScreenshots) { mutableStateOf(settings.sendScreenshots) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
@@ -244,6 +247,19 @@ fun AgentSettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
 
+                    OutlinedTextField(
+                        value = confirmTimeoutInput,
+                        onValueChange = { confirmTimeoutInput = it },
+                        label = {
+                            Text(
+                                "Confirmation timeout (sec, ${AgentSettings.MIN_CONFIRMATION_TIMEOUT_SECONDS}–${AgentSettings.MAX_CONFIRMATION_TIMEOUT_SECONDS})"
+                            )
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
                     HorizontalDivider()
 
                     Row(
@@ -273,12 +289,17 @@ fun AgentSettingsScreen(
                         onClick = {
                             val parsedSteps = maxStepsInput.trim().toIntOrNull()
                                 ?: AgentSettings.DEFAULT_MAX_STEPS
+                            val parsedTimeout = confirmTimeoutInput.trim().toIntOrNull()
+                                ?: AgentSettings.DEFAULT_CONFIRMATION_TIMEOUT_SECONDS
                             AgentRuntime.updateSettings(
                                 modelName = modelNameInput,
                                 maxSteps = parsedSteps,
-                                sendScreenshots = sendScreenshots
+                                sendScreenshots = sendScreenshots,
+                                confirmationTimeoutSeconds = parsedTimeout
                             )
-                            statusBanner = "Settings saved (model=${modelNameInput.trim()}, maxSteps=${parsedSteps.coerceIn(AgentSettings.MIN_STEPS, AgentSettings.MAX_STEPS_CAP)})."
+                            statusBanner = "Settings saved (model=${modelNameInput.trim()}, " +
+                                "maxSteps=${parsedSteps.coerceIn(AgentSettings.MIN_STEPS, AgentSettings.MAX_STEPS_CAP)}, " +
+                                "confirmTimeout=${parsedTimeout.coerceIn(AgentSettings.MIN_CONFIRMATION_TIMEOUT_SECONDS, AgentSettings.MAX_CONFIRMATION_TIMEOUT_SECONDS)}s)."
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {

@@ -8,6 +8,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!-- Required on Android 13+ (API 33+) so the notification-shade Stop button is visible -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Required for the floating Tamagotchi overlay over other apps -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- Short haptic buzz when confirmation is needed -->
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <!--
         Android 11+ (API 30+) package visibility:

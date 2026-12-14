@@ -6,9 +6,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
+import androidx.core.net.toUri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,6 +38,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -76,6 +80,11 @@ import com.example.tamogachi.agent.loop.AgentStepRecord
 import com.example.tamogachi.agent.loop.PendingConfirmation
 import com.example.tamogachi.agent.model.AgentLogEntry
 import com.example.tamogachi.agent.model.ScreenSnapshot
+import com.example.tamogachi.agent.pet.PetStats
+import com.example.tamogachi.avatar.AvatarExpression
+import com.example.tamogachi.avatar.AvatarStateMapper
+import com.example.tamogachi.avatar.TamagotchiCharacter
+import com.example.tamogachi.avatar.rememberAvatarRenderParams
 import com.example.tamogachi.ui.theme.TamogachiTheme
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -103,6 +112,9 @@ fun PetAgentConsoleScreen() {
     val settings by AgentRuntime.settings.collectAsState()
     val loopState by AgentRuntime.loopState.collectAsState()
     val savedRuns by AgentRuntime.savedRuns.collectAsState()
+    val isOverlayVisible by AgentRuntime.isOverlayVisible.collectAsState()
+    val petStats by AgentRuntime.petStats.collectAsState()
+    val previewOverride by AgentRuntime.previewOverride.collectAsState()
 
     var showSettingsScreen by remember { mutableStateOf(false) }
 
@@ -114,12 +126,16 @@ fun PetAgentConsoleScreen() {
     var isEnabledInSettings by remember {
         mutableStateOf(AgentRuntime.isServiceEnabledInSystem(context))
     }
+    var hasOverlayPermission by remember {
+        mutableStateOf(AgentRuntime.canDrawOverlays(context))
+    }
 
-    // Refresh system settings state whenever user returns from Settings -> Accessibility.
+    // Refresh system settings state whenever user returns from Settings.
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 isEnabledInSettings = AgentRuntime.isServiceEnabledInSystem(context)
+                hasOverlayPermission = AgentRuntime.canDrawOverlays(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -195,7 +211,7 @@ fun PetAgentConsoleScreen() {
         }
     }
 
-    fun startGoalTask() {
+    fun requestNotificationsIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 context,
@@ -205,6 +221,27 @@ fun PetAgentConsoleScreen() {
                 notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
+    }
+
+    fun openOverlayPermissionSettings() {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            "package:${context.packageName}".toUri()
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            val fallback = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(fallback) }
+        }
+    }
+
+    fun startGoalTask() {
+        requestNotificationsIfNeeded()
         AgentRuntime.startAutonomousTask(context, goalInput)
     }
 
@@ -219,7 +256,7 @@ fun PetAgentConsoleScreen() {
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "Phase 2: Autonomous Loop • ${settings.modelName}",
+                            text = "Phase 3: Face & Brain • ${settings.modelName}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -284,6 +321,22 @@ fun PetAgentConsoleScreen() {
                     countdownSeconds = 0
                     countdownLabel = ""
                 }
+            )
+
+            FloatingFaceAndPetCard(
+                hasOverlayPermission = hasOverlayPermission,
+                isOverlayVisible = isOverlayVisible,
+                loopState = loopState,
+                petStats = petStats,
+                previewOverride = previewOverride,
+                onGrantOverlayPermission = ::openOverlayPermissionSettings,
+                onShowPet = {
+                    requestNotificationsIfNeeded()
+                    AgentRuntime.showOverlay(context)
+                },
+                onHidePet = { AgentRuntime.hideOverlay(context) },
+                onPetTap = { AgentRuntime.recordPetInteraction() },
+                onSelectPreview = { expr -> AgentRuntime.setPreviewExpression(expr) }
             )
 
             // Phase 2 Autonomous Goal Runner
@@ -1313,6 +1366,136 @@ private fun LogPanelCard(
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FloatingFaceAndPetCard(
+    hasOverlayPermission: Boolean,
+    isOverlayVisible: Boolean,
+    loopState: AgentLoopState,
+    petStats: PetStats,
+    previewOverride: AvatarExpression?,
+    onGrantOverlayPermission: () -> Unit,
+    onShowPet: () -> Unit,
+    onHidePet: () -> Unit,
+    onPetTap: () -> Unit,
+    onSelectPreview: (AvatarExpression?) -> Unit
+) {
+    val activeExpression = AvatarStateMapper.resolveExpression(
+        loopState = loopState,
+        isSleeping = false,
+        postTaskHoldActive = loopState.phase == AgentLoopPhase.DONE || loopState.phase == AgentLoopPhase.FAILED,
+        previewOverride = previewOverride
+    )
+    val renderParams = rememberAvatarRenderParams(
+        expression = activeExpression,
+        petStats = petStats
+    )
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TamagotchiCharacter(
+                    params = renderParams,
+                    modifier = Modifier
+                        .size(76.dp)
+                        .clickable { onPetTap() }
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "Tamagotchi Face (${activeExpression.label})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "${AvatarStateMapper.moodLabel(petStats)} • Mood ${petStats.mood}% • Energy ${petStats.energy}%",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    LinearProgressIndicator(
+                        progress = { petStats.mood / 100f },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    LinearProgressIndicator(
+                        progress = { petStats.energy / 100f },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+
+            if (!hasOverlayPermission) {
+                Text(
+                    text = "Grant 'Appear on top' permission so the floating face stays visible over any app.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+                Button(
+                    onClick = onGrantOverlayPermission,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Grant Overlay Permission")
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onShowPet,
+                        enabled = !isOverlayVisible,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (isOverlayVisible) "Pet Active" else "Show Pet")
+                    }
+                    OutlinedButton(
+                        onClick = onHidePet,
+                        enabled = isOverlayVisible,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Hide Pet")
+                    }
+                }
+            }
+
+            Text(
+                text = "Preview Expression (applies to floating face too):",
+                style = MaterialTheme.typography.labelMedium
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                FilterChip(
+                    selected = previewOverride == null,
+                    onClick = { onSelectPreview(null) },
+                    label = { Text("Live") }
+                )
+                AvatarExpression.entries.forEach { expr ->
+                    FilterChip(
+                        selected = previewOverride == expr,
+                        onClick = { onSelectPreview(expr) },
+                        label = { Text(expr.label) }
+                    )
                 }
             }
         }

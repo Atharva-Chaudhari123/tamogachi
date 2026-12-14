@@ -32,7 +32,8 @@ import kotlin.time.Duration.Companion.milliseconds
  *   We catch and report these cleanly via [PerceptionStatus].
  */
 class AccessibilityScreenPerceiver(
-    private val serviceProvider: () -> AccessibilityService?
+    private val serviceProvider: () -> AccessibilityService?,
+    private val withHiddenOverlayForScreenshot: suspend (suspend () -> AccessibilityService.ScreenshotResult?) -> AccessibilityService.ScreenshotResult? = { it() }
 ) : ScreenPerceiver {
 
     private val snapshotCounter = AtomicLong(0L)
@@ -250,26 +251,28 @@ class AccessibilityScreenPerceiver(
         }
         val service = serviceProvider() ?: return null
 
-        val result = withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS.milliseconds) {
-            suspendCancellableCoroutine<AccessibilityService.ScreenshotResult?> { cont ->
-                try {
-                    service.takeScreenshot(
-                        Display.DEFAULT_DISPLAY,
-                        service.mainExecutor,
-                        object : AccessibilityService.TakeScreenshotCallback {
-                            override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
-                                if (cont.isActive) cont.resume(screenshot)
-                            }
+        val result = withHiddenOverlayForScreenshot {
+            withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS.milliseconds) {
+                suspendCancellableCoroutine<AccessibilityService.ScreenshotResult?> { cont ->
+                    try {
+                        service.takeScreenshot(
+                            Display.DEFAULT_DISPLAY,
+                            service.mainExecutor,
+                            object : AccessibilityService.TakeScreenshotCallback {
+                                override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
+                                    if (cont.isActive) cont.resume(screenshot)
+                                }
 
-                            override fun onFailure(errorCode: Int) {
-                                PetLogger.w("takeScreenshot failed with code=$errorCode")
-                                if (cont.isActive) cont.resume(null)
+                                override fun onFailure(errorCode: Int) {
+                                    PetLogger.w("takeScreenshot failed with code=$errorCode")
+                                    if (cont.isActive) cont.resume(null)
+                                }
                             }
-                        }
-                    )
-                } catch (e: Throwable) {
-                    PetLogger.w("takeScreenshot threw exception", e)
-                    if (cont.isActive) cont.resume(null)
+                        )
+                    } catch (e: Throwable) {
+                        PetLogger.w("takeScreenshot threw exception", e)
+                        if (cont.isActive) cont.resume(null)
+                    }
                 }
             }
         } ?: return null

@@ -5,10 +5,10 @@ This document provides architectural context and roadmap status for **PetAgent**
 ---
 
 ## Tech Stack & Constraints
-- **Language / UI**: Kotlin, Jetpack Compose (Material 3), Gradle Kotlin DSL (`app/build.gradle.kts`)
+- **Language / UI**: Kotlin, Jetpack Compose (Material 3 + Canvas), Gradle Kotlin DSL (`app/build.gradle.kts`)
 - **SDK**: `minSdk = 26`, `compileSdk = 37`, `targetSdk = 37`
 - **Install model**: Standard non-root Android app using public Android SDK APIs only
-- **Dependencies**: Minimal — AndroidX Compose BOM, Core KTX, Activity Compose, Lifecycle Runtime KTX (no external HTTP/JSON/crypto SDKs)
+- **Dependencies**: Minimal — AndroidX Compose BOM, Core KTX, Activity Compose, Lifecycle Runtime KTX (no external HTTP/JSON/crypto/animation SDKs)
 
 ---
 
@@ -16,22 +16,22 @@ This document provides architectural context and roadmap status for **PetAgent**
 
 ```text
 +-------------------------------------------------------------------+
-|                        Presentation & I/O                         |
-|  - MainActivity / PetAgentConsoleScreen (goal, STOP, live steps)  |
-|  - AgentSettingsScreen (API key, model, maxSteps, screenshots)    |
-|  - [Future] Floating Overlay Window (Tamagotchi Avatar + mood)    |
-|  - [Future] Voice I/O (SpeechRecognizer / TTS)                    |
+|                        Presentation & Face                        |
+|  - MainActivity / PetAgentConsoleScreen + AgentSettingsScreen     |
+|  - FloatingOverlayManager + FloatingOverlayContent (WRAP_CONTENT) |
+|  - OverlayLifecycleOwner (Lifecycle + SavedState + ViewModelStore)|
+|  - Avatar: AvatarStateMapper -> AvatarAnimator -> Canvas Renderer |
 +---------------------------------+---------------------------------+
                                   |
                                   v
 +-------------------------------------------------------------------+
 |               Agent Orchestration & Foreground Host               |
-|  - AgentForegroundService (specialUse FGS + shade STOP button)    |
-|  - AgentRuntime (facade: StateFlows, settings, delegates)         |
+|  - AgentForegroundService (specialUse: Standby & Active modes)    |
+|  - AgentRuntime (facade: StateFlows, settings, pet, overlay)      |
 |  - AgentLoopController:                                           |
 |      Perceive -> Think -> Validate -> StuckCheck -> SafetyGate    |
-|      -> Act -> Settle -> Repeat                                   |
-|  - AgentEmotion (idle, thinking, working, happy, confused, sad)   |
+|      (with timeout) -> Act -> Settle -> Repeat                    |
+|  - PetRepository (mood & energy persisted in SharedPreferences)   |
 |  - SensitiveActionPolicy (banking/payment & sensitive guardrails) |
 |  - TaskRunLogger (JSON run logs in filesDir/petagent_runs/)       |
 +----------+----------------------+----------------------+----------+
@@ -42,7 +42,8 @@ This document provides architectural context and roadmap status for **PetAgent**
 | ScreenPerceiver   |  | LlmClient          |  | ActionPerformer    |
 | Accessibility-    |  | GeminiLlmClient    |  | Accessibility-     |
 |  ScreenPerceiver  |  | AgentSystemPrompt  |  |  ActionPerformer   |
-| ScreenTreeBuilder |  | DecisionValidator  |  |                    |
+| (hides overlay on |  | DecisionValidator  |  | (overlay touch     |
+|  API 30+ shots)   |  |                    |  |  passthrough)      |
 +---------+---------+  +--------------------+  +---------+----------+
           |                                              |
           +----------------------+-----------------------+
@@ -55,10 +56,10 @@ This document provides architectural context and roadmap status for **PetAgent**
 ```
 
 ### Key Boundaries for Future Phases
-1. **Avatar Integration (Phase 3)**: Observe `AgentRuntime.loopState` (`phase`, `emotion`, `statusMessage`, `pendingConfirmation`, `isRunning`) — `AgentEmotion` values (`idle`, `thinking`, `working`, `happy`, `confused`, `sad`) are already emitted at every step.
-2. **Swappable LLM Providers**: Implement `LlmClient` (`agent/llm/LlmModels.kt`) and inject it in `AgentRuntime.ensureInitialized`.
-3. **Safety Rules**: All banking/payment packages and sensitive-action keywords live in one file: `agent/safety/SensitiveActionPolicy.kt`.
-4. **System Prompt**: All prompt-engineering instructions and JSON schema descriptions live in `agent/llm/AgentSystemPrompt.kt`.
+1. **Swapping Character Art (Rive / Sprites)**: Replace only `avatar/TamagotchiCharacterCanvas.kt`; `avatar/AvatarModels.kt` (`AvatarRenderParams`, `AvatarStateMapper`) and `avatar/AvatarAnimator.kt` remain intact.
+2. **Voice Talking Animation (Phase 5)**: `AvatarExpression.TALKING` is already implemented and animated; wire TTS speaking state into `AvatarStateMapper`.
+3. **Swappable LLM Providers**: Implement `LlmClient` (`agent/llm/LlmModels.kt`) and inject it in `AgentRuntime.ensureInitialized`.
+4. **Safety Rules & System Prompt**: Edit `agent/safety/SensitiveActionPolicy.kt` and `agent/llm/AgentSystemPrompt.kt`.
 
 ---
 
@@ -66,31 +67,28 @@ This document provides architectural context and roadmap status for **PetAgent**
 
 ### Phase 1: Perception & Action Foundation — **DONE**
 - [x] `PetAccessibilityService` + manifest `<queries>` + XML config (`res/xml/` and `res/xml-v30/`).
-- [x] `ScreenTreeBuilder` + `AccessibilityScreenPerceiver` (detailed + compact outputs, password redaction, chunked Logcat `"PetAgent"`, API 30+ optional JPEG screenshot).
-- [x] `AccessibilityActionPerformer` (global nav, index click + coordinate fallback, tap, swipe, `ACTION_SET_TEXT`, scroll, `openApp`).
+- [x] `ScreenTreeBuilder` + `AccessibilityScreenPerceiver` + `AccessibilityActionPerformer`.
 - [x] Phase 1 manual test console & sandbox.
 
 ### Phase 2: The Brain (`Perceive -> Think -> Act`) — **DONE**
-- [x] `LlmClient` interface + `GeminiLlmClient` (direct HTTPS REST, default `gemini-3.8-flash`, `responseSchema` JSON mode, timeouts & offline error handling).
-- [x] `AgentSystemPrompt` with `<UNTRUSTED_SCREEN_CONTENT>` prompt-injection defense and `AgentEmotion` output.
-- [x] `DecisionValidator` (strict JSON & parameter validation with 1 corrective retry).
-- [x] `AgentLoopController` + `StuckDetector` + configurable step limit (default 20).
-- [x] `SensitiveActionPolicy` + in-app Approve/Deny confirmation gate (auto-brings `MainActivity` to foreground when triggered).
-- [x] `AgentForegroundService` (`specialUse`) with persistent notification-shade **STOP** button.
-- [x] `SecureKeyStore` (`AndroidKeyStore` AES-256-GCM) + `AgentSettingsRepository` + `AgentSettingsScreen`.
-- [x] `TaskRunLogger` (JSON task history without passwords) + live step UI + unit tests.
+- [x] `LlmClient` + `GeminiLlmClient` (`gemini-3.8-flash` default, `responseSchema` JSON mode).
+- [x] `AgentSystemPrompt` (`<UNTRUSTED_SCREEN_CONTENT>` injection defense + target accuracy rules).
+- [x] `DecisionValidator`, `AgentLoopController`, `StuckDetector`, `SensitiveActionPolicy`, `SecureKeyStore`, `TaskRunLogger`.
+- [x] `AgentForegroundService` (`specialUse`) with notification-shade **STOP**.
 
-### Phase 3: Tamagotchi Avatar & Floating Overlay — **TODO**
-- [ ] Request `SYSTEM_ALERT_WINDOW` and render a draggable Compose overlay avatar (`WindowManager` + `ComposeView`).
-- [ ] Animate the Tamagotchi character directly from `AgentRuntime.loopState.value.emotion` & `phase`.
-- [ ] Tap avatar to expand quick goal input, view confirmation prompts, or tap STOP without leaving the current app.
+### Phase 3: Tamagotchi Avatar & Floating Overlay — **DONE**
+- [x] `OverlayLifecycleOwner` + `FloatingOverlayManager` (`TYPE_APPLICATION_OVERLAY`, `WRAP_CONTENT`, edge-snapping, saved position, `FLAG_NOT_TOUCHABLE` gesture passthrough, screenshot hiding).
+- [x] `AgentForegroundService` standby mode (`Show Pet` / `Hide Pet` in-app, long-press menu, and notification).
+- [x] Separated `AvatarModels` / `AvatarAnimator` / `TamagotchiCharacterCanvas` (`idle`, `thinking`, `working`, `happy`, `confused`, `sad`, `sleeping`, `talking`, `attention`).
+- [x] Auto-expanding in-overlay confirmation card with short vibration + configurable timeout (default 60s, treated as Deny).
+- [x] Light `PetRepository` (`mood` & `energy` stats influencing idle animation).
 
 ### Phase 4: Notification Listener & Proactive Triggers — **TODO**
 - [ ] Implement `NotificationListenerService` feeding structured notifications into perception.
 - [ ] User-approved notification summaries and reply workflows.
 
 ### Phase 5: Voice Interface — **TODO**
-- [ ] `RECORD_AUDIO` permission, Speech-to-Text goal input, and Text-to-Speech responses synced with avatar speaking animations.
+- [ ] `RECORD_AUDIO` permission, Speech-to-Text goal input, and Text-to-Speech responses driving `AvatarExpression.TALKING`.
 
 ### Phase 6: Desktop Companion Link — **TODO**
 - [ ] Secure WebSocket / LAN / Tailscale bridge between PetAgent on the phone and a desktop companion daemon.

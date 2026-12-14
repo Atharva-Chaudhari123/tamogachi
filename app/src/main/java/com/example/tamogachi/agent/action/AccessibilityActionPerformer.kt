@@ -28,7 +28,8 @@ import kotlin.time.Duration.Companion.milliseconds
 class AccessibilityActionPerformer(
     private val appContext: Context,
     private val serviceProvider: () -> AccessibilityService?,
-    private val perceiver: AccessibilityScreenPerceiver
+    private val perceiver: AccessibilityScreenPerceiver,
+    private val withGestureOverlayPassthrough: suspend (suspend () -> Boolean) -> Boolean = { it() }
 ) : ActionPerformer {
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -387,27 +388,29 @@ class AccessibilityActionPerformer(
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
 
-        val result = withTimeoutOrNull((durationMs + GESTURE_TIMEOUT_BUFFER_MS).milliseconds) {
-            suspendCancellableCoroutine { cont ->
-                val callback = object : AccessibilityService.GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(true)
-                    }
+        val result = withGestureOverlayPassthrough {
+            withTimeoutOrNull((durationMs + GESTURE_TIMEOUT_BUFFER_MS).milliseconds) {
+                suspendCancellableCoroutine { cont ->
+                    val callback = object : AccessibilityService.GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(true)
+                        }
 
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(false)
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(false)
+                        }
+                    }
+                    val dispatched = runCatching {
+                        service.dispatchGesture(gesture, callback, mainHandler)
+                    }.getOrDefault(false)
+
+                    if (!dispatched && cont.isActive) {
+                        cont.resume(false)
                     }
                 }
-                val dispatched = runCatching {
-                    service.dispatchGesture(gesture, callback, mainHandler)
-                }.getOrDefault(false)
-
-                if (!dispatched && cont.isActive) {
-                    cont.resume(false)
-                }
-            }
+            } ?: false
         }
-        return result == true
+        return result
     }
 
     private fun succeed(actionName: String, message: String): ActionResult {

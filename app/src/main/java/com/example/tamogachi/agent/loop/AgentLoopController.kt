@@ -29,8 +29,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Pure stuck-detection tracker extracted so it can be unit-tested cleanly.
@@ -99,6 +101,8 @@ class AgentLoopController(
     private val onRequestForegroundForConfirmation: () -> Unit,
     private val onRunFinished: () -> Unit,
     private val onActionLogged: (category: String, success: Boolean, message: String) -> Unit,
+    private val isOverlayVisibleProvider: () -> Boolean = { false },
+    private val onTaskOutcome: (AgentLoopPhase) -> Unit = {},
     private val initialSettleDelayMs: Long = INITIAL_SETTLE_MS,
     private val stepSettleDelayMs: Long = STEP_SETTLE_MS
 ) {
@@ -369,14 +373,25 @@ class AgentLoopController(
                         "Approval needed (Step $step/$maxSteps)",
                         reasonText
                     )
-                    onRequestForegroundForConfirmation()
+                    if (!isOverlayVisibleProvider()) {
+                        onRequestForegroundForConfirmation()
+                    }
 
-                    val approved = deferred.await()
+                    val timeoutSecs = settings.confirmationTimeoutSeconds
+                    val decisionResultBool = withTimeoutOrNull(timeoutSecs.seconds) {
+                        deferred.await()
+                    }
                     activeConfirmation = null
                     _state.update { it.copy(pendingConfirmation = null) }
 
-                    if (!approved) {
-                        confirmationStatus = "DENIED"
+                    if (decisionResultBool != true) {
+                        val timedOut = decisionResultBool == null
+                        confirmationStatus = if (timedOut) "TIMED_OUT (DENIED)" else "DENIED"
+                        val denialDetail = if (timedOut) {
+                            "Confirmation timed out after ${timeoutSecs}s (treated as Deny)."
+                        } else {
+                            "Action denied by user."
+                        }
                         val deniedRecord = AgentStepRecord(
                             stepNumber = step,
                             timestampMs = System.currentTimeMillis(),
@@ -387,15 +402,19 @@ class AgentLoopController(
                             confirmationStatus = confirmationStatus,
                             confirmationReason = reasonText,
                             actionSuccess = false,
-                            actionResultMessage = "Action denied by user."
+                            actionResultMessage = denialDetail
                         )
                         stepRecords.add(deniedRecord)
                         _state.update { it.copy(steps = stepRecords.toList()) }
-                        onActionLogged("SAFETY_GATE", false, "User denied: ${pending.actionSummary}")
+                        onActionLogged("SAFETY_GATE", false, denialDetail)
 
                         finalPhase = AgentLoopPhase.STOPPED
                         finalEmotion = AgentEmotion.IDLE
-                        finalMessage = "Stopped: you denied sensitive action '${pending.actionSummary}'."
+                        finalMessage = if (timedOut) {
+                            "Stopped: confirmation timed out after ${timeoutSecs}s (treated as Deny) for '${pending.actionSummary}'."
+                        } else {
+                            "Stopped: you denied sensitive action '${pending.actionSummary}'."
+                        }
                         break
                     }
                     confirmationStatus = "APPROVED"
@@ -491,6 +510,7 @@ class AgentLoopController(
                     pendingConfirmation = null
                 )
             }
+            onTaskOutcome(finalPhase)
             onRunFinished()
         }
     }

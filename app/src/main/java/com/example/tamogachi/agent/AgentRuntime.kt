@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.ComponentName
 import android.content.Context
+import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import com.example.tamogachi.agent.action.AccessibilityActionPerformer
 import com.example.tamogachi.agent.action.ActionPerformer
@@ -13,6 +14,7 @@ import com.example.tamogachi.agent.llm.GeminiLlmClient
 import com.example.tamogachi.agent.logging.TaskRunLogger
 import com.example.tamogachi.agent.logging.TaskRunRecord
 import com.example.tamogachi.agent.loop.AgentLoopController
+import com.example.tamogachi.agent.loop.AgentLoopPhase
 import com.example.tamogachi.agent.loop.AgentLoopState
 import com.example.tamogachi.agent.model.ActionResult
 import com.example.tamogachi.agent.model.AgentLogEntry
@@ -20,7 +22,11 @@ import com.example.tamogachi.agent.model.PerceptionStatus
 import com.example.tamogachi.agent.model.ScreenSnapshot
 import com.example.tamogachi.agent.perception.AccessibilityScreenPerceiver
 import com.example.tamogachi.agent.perception.ScreenPerceiver
+import com.example.tamogachi.agent.pet.PetRepository
+import com.example.tamogachi.agent.pet.PetStats
 import com.example.tamogachi.agent.util.PetLogger
+import com.example.tamogachi.avatar.AvatarExpression
+import com.example.tamogachi.overlay.FloatingOverlayManager
 import com.example.tamogachi.service.AgentForegroundService
 import com.example.tamogachi.service.PetAccessibilityService
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,8 +37,8 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Clean facade connecting the Android AccessibilityService and ForegroundService
- * with the UI, Phase 2 LLM loop, and future Phase 3+ Avatar / Voice / Desktop modules.
+ * Clean facade connecting the Android AccessibilityService, ForegroundService,
+ * FloatingOverlayManager, LLM loop, Pet stats, and UI.
  *
  * Implements both [ScreenPerceiver] and [ActionPerformer] so downstream layers
  * never touch [AccessibilityService] directly.
@@ -54,11 +60,17 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     private val _logs = MutableStateFlow<List<AgentLogEntry>>(emptyList())
     val logs: StateFlow<List<AgentLogEntry>> = _logs.asStateFlow()
 
+    private val _previewOverride = MutableStateFlow<AvatarExpression?>(null)
+    val previewOverride: StateFlow<AvatarExpression?> = _previewOverride.asStateFlow()
+
     private val _fallbackSettings = MutableStateFlow(AgentSettings())
     private val _fallbackLoopState = MutableStateFlow(AgentLoopState())
     private val _fallbackRuns = MutableStateFlow<List<TaskRunRecord>>(emptyList())
+    private val _fallbackPetStats = MutableStateFlow(PetStats())
+    private val _fallbackOverlayVisible = MutableStateFlow(false)
 
-    private val perceiver = AccessibilityScreenPerceiver { serviceRef.get() }
+    @Volatile
+    private var perceiver: AccessibilityScreenPerceiver? = null
 
     @Volatile
     private var actionPerformer: AccessibilityActionPerformer? = null
@@ -67,10 +79,16 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     private var settingsRepository: AgentSettingsRepository? = null
 
     @Volatile
+    private var petRepository: PetRepository? = null
+
+    @Volatile
     private var taskRunLogger: TaskRunLogger? = null
 
     @Volatile
     private var loopController: AgentLoopController? = null
+
+    @Volatile
+    private var overlayManager: FloatingOverlayManager? = null
 
     val settings: StateFlow<AgentSettings>
         get() = settingsRepository?.settings ?: _fallbackSettings.asStateFlow()
@@ -81,23 +99,42 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     val savedRuns: StateFlow<List<TaskRunRecord>>
         get() = taskRunLogger?.recentRuns ?: _fallbackRuns.asStateFlow()
 
+    val petStats: StateFlow<PetStats>
+        get() = petRepository?.stats ?: _fallbackPetStats.asStateFlow()
+
+    val isOverlayVisible: StateFlow<Boolean>
+        get() = overlayManager?.isVisible ?: _fallbackOverlayVisible.asStateFlow()
+
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext
         val firstInit = appContextRef.compareAndSet(null, appCtx)
-        if (firstInit || actionPerformer == null) {
+        if (firstInit || actionPerformer == null || perceiver == null) {
+            val repo = AgentSettingsRepository(appCtx)
+            val petRepo = PetRepository(appCtx)
+            val logger = TaskRunLogger(appCtx)
+
+            val screenPerceiver = AccessibilityScreenPerceiver(
+                serviceProvider = { serviceRef.get() },
+                withHiddenOverlayForScreenshot = { block ->
+                    val mgr = overlayManager
+                    if (mgr != null) mgr.withHiddenForScreenshot(block) else block()
+                }
+            )
             val performer = AccessibilityActionPerformer(
                 appContext = appCtx,
                 serviceProvider = { serviceRef.get() },
-                perceiver = perceiver
+                perceiver = screenPerceiver,
+                withGestureOverlayPassthrough = { block ->
+                    val mgr = overlayManager
+                    if (mgr != null) mgr.withTouchPassthrough(block) else block()
+                }
             )
-            val repo = AgentSettingsRepository(appCtx)
-            val logger = TaskRunLogger(appCtx)
             val llmClient = GeminiLlmClient(
                 apiKeyProvider = { repo.loadApiKey() },
                 modelNameProvider = { repo.currentSettings().modelName }
             )
             val controller = AgentLoopController(
-                perceiver = perceiver,
+                perceiver = screenPerceiver,
                 actionPerformer = performer,
                 llmClient = llmClient,
                 runLogger = logger,
@@ -108,17 +145,42 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                     AgentForegroundService.current()?.bringAppToForeground()
                 },
                 onRunFinished = {
-                    AgentForegroundService.current()?.stopForegroundAndSelf()
+                    AgentForegroundService.current()?.onTaskLoopFinished()
                 },
                 onActionLogged = { category, success, message ->
                     appendLog(category = category, success = success, message = message)
+                },
+                isOverlayVisibleProvider = { overlayManager?.isVisible?.value == true },
+                onTaskOutcome = { phase ->
+                    when (phase) {
+                        AgentLoopPhase.DONE -> petRepo.recordTaskSucceeded()
+                        AgentLoopPhase.FAILED -> petRepo.recordTaskFailed()
+                        AgentLoopPhase.STOPPED -> petRepo.recordTaskStopped()
+                        else -> Unit
+                    }
                 }
             )
 
+            val overlay = FloatingOverlayManager(
+                appContext = appCtx,
+                settingsRepository = repo,
+                petRepository = petRepo,
+                loopStateFlow = controller.state,
+                previewOverrideFlow = _previewOverride.asStateFlow(),
+                onStartGoal = { goal -> startAutonomousTask(appCtx, goal) },
+                onStopTask = { stopAutonomousTask(appCtx) },
+                onApproveConfirmation = { resolveConfirmation(true) },
+                onDenyConfirmation = { resolveConfirmation(false) },
+                onHideRequested = { hideOverlay(appCtx) }
+            )
+
+            perceiver = screenPerceiver
             actionPerformer = performer
             settingsRepository = repo
+            petRepository = petRepo
             taskRunLogger = logger
             loopController = controller
+            overlayManager = overlay
         }
     }
 
@@ -145,6 +207,42 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
         )
     }
 
+    // --- Phase 3 Overlay & Pet Controls ---
+
+    fun canDrawOverlays(context: Context): Boolean = Settings.canDrawOverlays(context)
+
+    fun showOverlay(context: Context): Boolean {
+        ensureInitialized(context)
+        if (!canDrawOverlays(context)) {
+            appendLog("OVERLAY", false, "Grant 'Appear on top' permission before showing Pet.")
+            return false
+        }
+        AgentForegroundService.showOverlay(context.applicationContext)
+        appendLog("OVERLAY", true, "Showing floating Tamagotchi face in standby mode.")
+        return true
+    }
+
+    fun hideOverlay(context: Context) {
+        ensureInitialized(context)
+        AgentForegroundService.hideOverlay(context.applicationContext)
+        appendLog("OVERLAY", true, "Floating Tamagotchi face hidden.")
+    }
+
+    internal fun showOverlayInternal(): Boolean =
+        overlayManager?.show() == true
+
+    internal fun hideOverlayInternal() {
+        overlayManager?.hide()
+    }
+
+    fun setPreviewExpression(expression: AvatarExpression?) {
+        _previewOverride.value = expression
+    }
+
+    fun recordPetInteraction() {
+        petRepository?.recordUserInteraction()
+    }
+
     // --- Phase 2 Autonomous Task Controls ---
 
     fun startAutonomousTask(context: Context, goal: String): Boolean {
@@ -164,8 +262,9 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             return false
         }
 
+        _previewOverride.value = null
         appendLog("AGENT", true, "Starting autonomous goal: \"$cleanGoal\"")
-        AgentForegroundService.start(context.applicationContext, cleanGoal)
+        AgentForegroundService.startTask(context.applicationContext, cleanGoal)
         return true
     }
 
@@ -177,7 +276,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
 
     fun stopAutonomousTask(context: Context, reason: String = "Stopped by user.") {
         loopController?.stop(reason)
-        AgentForegroundService.stop(context.applicationContext)
+        AgentForegroundService.stopTask(context.applicationContext)
     }
 
     internal fun onForegroundStopRequested(reason: String) {
@@ -205,18 +304,24 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
         settingsRepository?.clearApiKey()
     }
 
-    fun updateSettings(modelName: String, maxSteps: Int, sendScreenshots: Boolean) {
-        settingsRepository?.updateSettings(modelName, maxSteps, sendScreenshots)
+    fun updateSettings(
+        modelName: String,
+        maxSteps: Int,
+        sendScreenshots: Boolean,
+        confirmationTimeoutSeconds: Int
+    ) {
+        settingsRepository?.updateSettings(
+            modelName = modelName,
+            maxSteps = maxSteps,
+            sendScreenshots = sendScreenshots,
+            confirmationTimeoutSeconds = confirmationTimeoutSeconds
+        )
     }
 
     fun clearSavedRuns() {
         taskRunLogger?.clearRuns()
     }
 
-    /**
-     * Checks via [AccessibilityManager] whether PetAccessibilityService is enabled
-     * in Android Settings (even if the system hasn't finished binding yet).
-     */
     fun isServiceEnabledInSystem(context: Context): Boolean {
         if (_isServiceConnected.value) return true
         val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
@@ -231,10 +336,19 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
         }
     }
 
-    override fun latestSnapshot(): ScreenSnapshot? = perceiver.latestSnapshot()
+    override fun latestSnapshot(): ScreenSnapshot? = perceiver?.latestSnapshot()
 
     override fun captureScreen(): ScreenSnapshot {
-        val snapshot = perceiver.captureScreen()
+        val activePerceiver = perceiver
+            ?: return ScreenSnapshot(
+                snapshotId = 0L,
+                timestampMs = System.currentTimeMillis(),
+                status = PerceptionStatus.SERVICE_NOT_CONNECTED,
+                packageName = null,
+                windowTitle = null,
+                note = "AgentRuntime not initialized."
+            )
+        val snapshot = activePerceiver.captureScreen()
         _lastSnapshot.value = snapshot
 
         val summary = when (snapshot.status) {
@@ -253,7 +367,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     }
 
     override suspend fun captureScreenshotBase64(): String? =
-        perceiver.captureScreenshotBase64()
+        perceiver?.captureScreenshotBase64()
 
     override suspend fun performBack(): ActionResult =
         runAction { it.performBack() }
