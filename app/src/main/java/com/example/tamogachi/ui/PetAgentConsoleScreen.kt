@@ -1,8 +1,13 @@
 package com.example.tamogachi.ui
 
+import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -33,6 +39,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -53,12 +60,20 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.tamogachi.agent.AgentRuntime
+import com.example.tamogachi.agent.llm.AgentEmotion
+import com.example.tamogachi.agent.logging.TaskRunRecord
+import com.example.tamogachi.agent.loop.AgentLoopPhase
+import com.example.tamogachi.agent.loop.AgentLoopState
+import com.example.tamogachi.agent.loop.AgentStepRecord
+import com.example.tamogachi.agent.loop.PendingConfirmation
 import com.example.tamogachi.agent.model.AgentLogEntry
 import com.example.tamogachi.agent.model.ScreenSnapshot
 import com.example.tamogachi.ui.theme.TamogachiTheme
@@ -70,6 +85,11 @@ import java.util.Date
 import java.util.Locale
 import kotlin.time.Duration.Companion.seconds
 
+private enum class ConsoleTab {
+    AGENT_AND_RUNS,
+    MANUAL_TOOLS
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun PetAgentConsoleScreen() {
@@ -80,6 +100,16 @@ fun PetAgentConsoleScreen() {
     val isConnected by AgentRuntime.isServiceConnected.collectAsState()
     val snapshot by AgentRuntime.lastSnapshot.collectAsState()
     val logs by AgentRuntime.logs.collectAsState()
+    val settings by AgentRuntime.settings.collectAsState()
+    val loopState by AgentRuntime.loopState.collectAsState()
+    val savedRuns by AgentRuntime.savedRuns.collectAsState()
+
+    var showSettingsScreen by remember { mutableStateOf(false) }
+
+    if (showSettingsScreen) {
+        AgentSettingsScreen(onBack = { showSettingsScreen = false })
+        return
+    }
 
     var isEnabledInSettings by remember {
         mutableStateOf(AgentRuntime.isServiceEnabledInSystem(context))
@@ -97,6 +127,13 @@ fun PetAgentConsoleScreen() {
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
+
+    val notificationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* Starting the foreground service continues either way */ }
+
+    var selectedTab by remember { mutableStateOf(ConsoleTab.AGENT_AND_RUNS) }
+    var goalInput by remember { mutableStateOf("open Settings and turn on Wi-Fi") }
 
     // Countdown state for "Dump in 5s" and optional 5s action delay.
     var countdownSeconds by remember { mutableIntStateOf(0) }
@@ -118,7 +155,7 @@ fun PetAgentConsoleScreen() {
     // Snapshot display mode: Compact vs Detailed
     var showCompactOutput by remember { mutableStateOf(true) }
 
-    // Local sandbox inputs so you can test click/type/password redaction in-app too.
+    // Local sandbox inputs
     var sandboxText by remember { mutableStateOf("") }
     var sandboxPassword by remember { mutableStateOf("") }
     var sandboxClicks by remember { mutableIntStateOf(0) }
@@ -158,6 +195,19 @@ fun PetAgentConsoleScreen() {
         }
     }
 
+    fun startGoalTask() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        AgentRuntime.startAutonomousTask(context, goalInput)
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -169,10 +219,15 @@ fun PetAgentConsoleScreen() {
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "Stage 1: Perception & Action Foundation",
+                            text = "Phase 2: Autonomous Loop • ${settings.modelName}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                },
+                actions = {
+                    TextButton(onClick = { showSettingsScreen = true }) {
+                        Text(if (settings.hasApiKey) "Settings" else "Set API Key")
                     }
                 }
             )
@@ -187,12 +242,43 @@ fun PetAgentConsoleScreen() {
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Big always-visible STOP control whenever a task is active
+            if (loopState.isRunning) {
+                Button(
+                    onClick = { AgentRuntime.stopAutonomousTask(context) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text(
+                        text = "STOP AGENT IMMEDIATELY",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            // Sensitive-action confirmation card
+            loopState.pendingConfirmation?.let { pending ->
+                ConfirmationGateCard(
+                    pending = pending,
+                    onApprove = { AgentRuntime.resolveConfirmation(approved = true) },
+                    onDeny = { AgentRuntime.resolveConfirmation(approved = false) }
+                )
+            }
+
             ServiceStatusCard(
                 isConnected = isConnected,
                 isEnabledInSettings = isEnabledInSettings,
+                hasApiKey = settings.hasApiKey,
                 countdownSeconds = countdownSeconds,
                 countdownLabel = countdownLabel,
                 onOpenSettings = ::openAccessibilitySettings,
+                onOpenAgentSettings = { showSettingsScreen = true },
                 onCancelCountdown = {
                     activeTimerJob?.cancel()
                     countdownSeconds = 0
@@ -200,366 +286,474 @@ fun PetAgentConsoleScreen() {
                 }
             )
 
-            PerceptionCard(
-                snapshot = snapshot,
-                showCompact = showCompactOutput,
-                onToggleMode = { showCompactOutput = it },
-                onDumpNow = {
-                    launchWithOptionalDelay("Dump Screen", forceFiveSeconds = false) {
-                        AgentRuntime.captureScreen()
-                    }
-                },
-                onDumpInFiveSeconds = {
-                    launchWithOptionalDelay("Dump Screen", forceFiveSeconds = true) {
-                        AgentRuntime.captureScreen()
-                    }
-                }
+            // Phase 2 Autonomous Goal Runner
+            AutonomousGoalCard(
+                goal = goalInput,
+                onGoalChange = { goalInput = it },
+                loopState = loopState,
+                onStart = ::startGoalTask,
+                onStop = { AgentRuntime.stopAutonomousTask(context) }
             )
 
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+            // View switcher: Agent Live Steps & Runs vs Phase 1 Manual Tools
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = selectedTab == ConsoleTab.AGENT_AND_RUNS,
+                    onClick = { selectedTab = ConsoleTab.AGENT_AND_RUNS },
+                    label = { Text("Live Steps & Runs") }
                 )
+                FilterChip(
+                    selected = selectedTab == ConsoleTab.MANUAL_TOOLS,
+                    onClick = { selectedTab = ConsoleTab.MANUAL_TOOLS },
+                    label = { Text("Manual Tools & Sandbox") }
+                )
+            }
+
+            if (selectedTab == ConsoleTab.AGENT_AND_RUNS) {
+                LiveStepsCard(steps = loopState.steps)
+                SavedRunsCard(
+                    runs = savedRuns,
+                    onClear = { AgentRuntime.clearSavedRuns() }
+                )
+                LogPanelCard(
+                    logs = logs,
+                    onClear = { AgentRuntime.clearLogs() }
+                )
+            } else {
+                PerceptionCard(
+                    snapshot = snapshot,
+                    showCompact = showCompactOutput,
+                    onToggleMode = { showCompactOutput = it },
+                    onDumpNow = {
+                        launchWithOptionalDelay("Dump Screen", forceFiveSeconds = false) {
+                            AgentRuntime.captureScreen()
+                        }
+                    },
+                    onDumpInFiveSeconds = {
+                        launchWithOptionalDelay("Dump Screen", forceFiveSeconds = true) {
+                            AgentRuntime.captureScreen()
+                        }
+                    }
+                )
+
+                ManualActionTesterCard(
+                    delayActionsFiveSeconds = delayActionsFiveSeconds,
+                    onDelayChange = { delayActionsFiveSeconds = it },
+                    elementIndexInput = elementIndexInput,
+                    onElementIndexChange = { elementIndexInput = it },
+                    tapXInput = tapXInput,
+                    onTapXChange = { tapXInput = it },
+                    tapYInput = tapYInput,
+                    onTapYChange = { tapYInput = it },
+                    swipeStartXInput = swipeStartXInput,
+                    onSwipeStartXChange = { swipeStartXInput = it },
+                    swipeStartYInput = swipeStartYInput,
+                    onSwipeStartYChange = { swipeStartYInput = it },
+                    swipeEndXInput = swipeEndXInput,
+                    onSwipeEndXChange = { swipeEndXInput = it },
+                    swipeEndYInput = swipeEndYInput,
+                    onSwipeEndYChange = { swipeEndYInput = it },
+                    textToTypeInput = textToTypeInput,
+                    onTextToTypeChange = { textToTypeInput = it },
+                    packageNameInput = packageNameInput,
+                    onPackageNameChange = { packageNameInput = it },
+                    onLaunchAction = { label, block ->
+                        launchWithOptionalDelay(label) { block() }
+                    }
+                )
+
+                LocalSandboxCard(
+                    sandboxClicks = sandboxClicks,
+                    onSandboxClick = { sandboxClicks++ },
+                    sandboxText = sandboxText,
+                    onSandboxTextChange = { sandboxText = it },
+                    sandboxPassword = sandboxPassword,
+                    onSandboxPasswordChange = { sandboxPassword = it }
+                )
+
+                LogPanelCard(
+                    logs = logs,
+                    onClear = { AgentRuntime.clearLogs() }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConfirmationGateCard(
+    pending: PendingConfirmation,
+    onApprove: () -> Unit,
+    onDeny: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+            contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Confirmation Required (Step ${pending.stepNumber})",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "App: ${pending.packageName ?: "unknown"}",
+                style = MaterialTheme.typography.labelMedium
+            )
+            if (pending.screenContext.isNotBlank()) {
+                Text(
+                    text = "Screen: ${pending.screenContext}",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            Text(
+                text = "Action: ${pending.actionSummary}",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "Reason: ${pending.reason}",
+                style = MaterialTheme.typography.bodySmall
+            )
+            Text(
+                text = "Agent says: ${pending.agentMessage}",
+                style = MaterialTheme.typography.bodySmall
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                Button(
+                    onClick = onApprove,
+                    modifier = Modifier.weight(1f)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    Text("Approve")
+                }
+                OutlinedButton(
+                    onClick = onDeny,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Deny & Stop")
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AutonomousGoalCard(
+    goal: String,
+    onGoalChange: (String) -> Unit,
+    loopState: AgentLoopState,
+    onStart: () -> Unit,
+    onStop: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Autonomous Goal",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                EmotionBadge(emotion = loopState.emotion, phase = loopState.phase)
+            }
+
+            OutlinedTextField(
+                value = goal,
+                onValueChange = onGoalChange,
+                enabled = !loopState.isRunning,
+                label = { Text("What should PetAgent do?") },
+                placeholder = { Text("e.g. open Settings and turn on Wi-Fi") },
+                minLines = 2,
+                maxLines = 3,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            if (!loopState.isRunning) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    listOf(
+                        "open Settings",
+                        "open Settings and turn on Wi-Fi",
+                        "open Chrome and search Android"
+                    ).forEach { sample ->
+                        OutlinedButton(onClick = { onGoalChange(sample) }) {
+                            Text(sample, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onStart,
+                    enabled = !loopState.isRunning && goal.isNotBlank(),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Start")
+                }
+                FilledTonalButton(
+                    onClick = onStop,
+                    enabled = loopState.isRunning,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Stop")
+                }
+            }
+
+            val stepBadge = if (loopState.currentStep > 0) {
+                "Step ${loopState.currentStep}/${loopState.maxSteps} • "
+            } else {
+                ""
+            }
+            Text(
+                text = "$stepBadge${loopState.statusMessage}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun EmotionBadge(
+    emotion: AgentEmotion,
+    phase: AgentLoopPhase
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer
+    ) {
+        Text(
+            text = "${phase.name} • ${emotion.wireValue}",
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSecondaryContainer
+        )
+    }
+}
+
+@Composable
+private fun LiveStepsCard(steps: List<AgentStepRecord>) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Live Step Feed (${steps.size})",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            if (steps.isEmpty()) {
+                Text(
+                    text = "No steps yet. Enter a goal above and tap Start.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                steps.reversed().forEach { step ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
                             Text(
-                                text = "Manual Action Tester",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold
+                                text = "Step ${step.stepNumber} • ${step.emotion.wireValue}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
                             )
+                            val statusText = when (step.actionSuccess) {
+                                true -> "OK"
+                                false -> "FAIL"
+                                null -> "..."
+                            }
                             Text(
-                                text = "Enable 5s delay to switch to another app before an action runs.",
+                                text = statusText,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = if (step.actionSuccess == false) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                }
+                            )
+                        }
+                        Text(
+                            text = "Saw: ${step.screenSummary}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        val decided = step.decision?.let {
+                            "${it.action}(${it.targetSummary()}) — \"${it.message}\""
+                        } ?: "No valid decision"
+                        Text(
+                            text = "Decided: $decided",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium
+                        )
+                        val reasoningText = step.decision?.reasoning
+                        if (!reasoningText.isNullOrBlank()) {
+                            Text(
+                                text = "Why: $reasoningText",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (!step.confirmationStatus.isNullOrBlank()) {
                             Text(
-                                text = "5s delay",
-                                style = MaterialTheme.typography.labelMedium
+                                text = "Safety Gate: ${step.confirmationStatus} (${step.confirmationReason.orEmpty()})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.tertiary
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Switch(
-                                checked = delayActionsFiveSeconds,
-                                onCheckedChange = { delayActionsFiveSeconds = it }
+                        }
+                        if (!step.actionResultMessage.isNullOrBlank()) {
+                            Text(
+                                text = "Result: ${step.actionResultMessage}",
+                                style = MaterialTheme.typography.bodySmall
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
 
-                    // System navigation
-                    Text("System Navigation", style = MaterialTheme.typography.labelLarge)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilledTonalButton(
-                            onClick = { launchWithOptionalDelay("Back") { AgentRuntime.performBack() } },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("Back") }
-                        FilledTonalButton(
-                            onClick = { launchWithOptionalDelay("Home") { AgentRuntime.performHome() } },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("Home") }
-                        FilledTonalButton(
-                            onClick = { launchWithOptionalDelay("Recents") { AgentRuntime.performRecents() } },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("Recents") }
-                    }
+@Composable
+private fun SavedRunsCard(
+    runs: List<TaskRunRecord>,
+    onClear: () -> Unit
+) {
+    val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+    var expandedRunId by remember { mutableStateOf<String?>(null) }
 
-                    HorizontalDivider()
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Saved Task Runs (${runs.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                TextButton(onClick = onClear) {
+                    Text("Clear")
+                }
+            }
 
-                    // Click element by compact index
-                    Text("Click Element by Compact Index", style = MaterialTheme.typography.labelLarge)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = elementIndexInput,
-                            onValueChange = { elementIndexInput = it },
-                            label = { Text("Index") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
-                        )
-                        Button(
-                            onClick = {
-                                val idx = elementIndexInput.trim().toIntOrNull()
-                                if (idx == null) {
-                                    AgentRuntime.appendInfoLog("CLICK", "Enter a valid integer index.")
-                                } else {
-                                    launchWithOptionalDelay("Click #$idx") {
-                                        AgentRuntime.clickElementByIndex(idx)
-                                    }
-                                }
-                            }
-                        ) { Text("Click Index") }
-                    }
-
-                    HorizontalDivider()
-
-                    // Scroll
-                    Text("Scroll Active Window", style = MaterialTheme.typography.labelLarge)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilledTonalButton(
-                            onClick = {
-                                launchWithOptionalDelay("Scroll Forward") {
-                                    AgentRuntime.scrollForward()
-                                }
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("Scroll Forward") }
-                        FilledTonalButton(
-                            onClick = {
-                                launchWithOptionalDelay("Scroll Backward") {
-                                    AgentRuntime.scrollBackward()
-                                }
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("Scroll Backward") }
-                    }
-
-                    HorizontalDivider()
-
-                    // Tap coordinates
-                    Text("Tap Coordinates (px)", style = MaterialTheme.typography.labelLarge)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = tapXInput,
-                            onValueChange = { tapXInput = it },
-                            label = { Text("X") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedTextField(
-                            value = tapYInput,
-                            onValueChange = { tapYInput = it },
-                            label = { Text("Y") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
-                        )
-                        Button(
-                            onClick = {
-                                val x = tapXInput.trim().toFloatOrNull()
-                                val y = tapYInput.trim().toFloatOrNull()
-                                if (x == null || y == null) {
-                                    AgentRuntime.appendInfoLog("TAP", "Enter valid X and Y coordinates.")
-                                } else {
-                                    launchWithOptionalDelay("Tap ($x,$y)") {
-                                        AgentRuntime.tapAt(x, y)
-                                    }
-                                }
-                            }
-                        ) { Text("Tap") }
-                    }
-
-                    HorizontalDivider()
-
-                    // Swipe gesture
-                    Text("Swipe Gesture (px)", style = MaterialTheme.typography.labelLarge)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = swipeStartXInput,
-                            onValueChange = { swipeStartXInput = it },
-                            label = { Text("Start X") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedTextField(
-                            value = swipeStartYInput,
-                            onValueChange = { swipeStartYInput = it },
-                            label = { Text("Start Y") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = swipeEndXInput,
-                            onValueChange = { swipeEndXInput = it },
-                            label = { Text("End X") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedTextField(
-                            value = swipeEndYInput,
-                            onValueChange = { swipeEndYInput = it },
-                            label = { Text("End Y") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
-                        )
-                        Button(
-                            onClick = {
-                                val sx = swipeStartXInput.trim().toFloatOrNull()
-                                val sy = swipeStartYInput.trim().toFloatOrNull()
-                                val ex = swipeEndXInput.trim().toFloatOrNull()
-                                val ey = swipeEndYInput.trim().toFloatOrNull()
-                                if (sx == null || sy == null || ex == null || ey == null) {
-                                    AgentRuntime.appendInfoLog("SWIPE", "Enter valid swipe coordinates.")
-                                } else {
-                                    launchWithOptionalDelay("Swipe") {
-                                        AgentRuntime.swipe(sx, sy, ex, ey)
-                                    }
-                                }
-                            }
-                        ) { Text("Swipe") }
-                    }
-
-                    HorizontalDivider()
-
-                    // Type text into focused field
-                    Text("Type into Focused Field", style = MaterialTheme.typography.labelLarge)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = textToTypeInput,
-                            onValueChange = { textToTypeInput = it },
-                            label = { Text("Text") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Button(
-                            onClick = {
-                                val text = textToTypeInput
-                                launchWithOptionalDelay("Type Text") {
-                                    AgentRuntime.typeText(text)
-                                }
-                            }
-                        ) { Text("Type") }
-                    }
-
-                    HorizontalDivider()
-
-                    // Open app by package name
-                    Text("Open App by Package Name", style = MaterialTheme.typography.labelLarge)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = packageNameInput,
-                            onValueChange = { packageNameInput = it },
-                            label = { Text("Package Name") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Button(
-                            onClick = {
-                                val pkg = packageNameInput
-                                launchWithOptionalDelay("Open App") {
-                                    AgentRuntime.openApp(pkg)
-                                }
-                            }
-                        ) { Text("Open") }
-                    }
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+            if (runs.isEmpty()) {
+                Text(
+                    text = "Completed runs are saved locally in app storage for debugging.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                runs.take(8).forEach { run ->
+                    val expanded = expandedRunId == run.runId
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                            .padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        listOf(
-                            "Settings" to "com.android.settings",
-                            "Chrome" to "com.android.chrome",
-                            "Samsung Calc" to "com.sec.android.app.popupcalculator"
-                        ).forEach { (label, pkg) ->
-                            OutlinedButton(
-                                onClick = { packageNameInput = pkg }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${run.finalPhase.name} • ${run.steps.size} steps • ${timeFormat.format(Date(run.startedAtMs))}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            TextButton(
+                                onClick = {
+                                    expandedRunId = if (expanded) null else run.runId
+                                }
                             ) {
-                                Text(label, style = MaterialTheme.typography.labelMedium)
+                                Text(if (expanded) "Hide" else "Details")
+                            }
+                        }
+                        Text(
+                            text = "Goal: ${run.goal}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = run.summaryMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (expanded) {
+                            HorizontalDivider()
+                            Text(
+                                text = "File: ${run.fileName} (${run.modelName})",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                            run.steps.forEach { s ->
+                                Text(
+                                    text = "#${s.stepNumber} [${s.emotion}] ${s.action}(${s.targetSummary}) -> ${s.actionResultMessage ?: ""}",
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                )
                             }
                         }
                     }
                 }
             }
-
-            // Local sandbox targets for quick single-device verification
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                )
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "Local Test Sandbox",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Use these local controls to verify click-by-index, typing, and password redaction.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        FilledTonalButton(onClick = { sandboxClicks++ }) {
-                            Text("Sandbox Target (clicks: $sandboxClicks)")
-                        }
-                    }
-                    OutlinedTextField(
-                        value = sandboxText,
-                        onValueChange = { sandboxText = it },
-                        label = { Text("Sandbox Input (focus me, then tap Type)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = sandboxPassword,
-                        onValueChange = { sandboxPassword = it },
-                        label = { Text("Password Field (verify redacted in dump)") },
-                        singleLine = true,
-                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            }
-
-            // In-app log viewer
-            LogPanelCard(
-                logs = logs,
-                onClear = { AgentRuntime.clearLogs() }
-            )
         }
     }
 }
@@ -568,9 +762,11 @@ fun PetAgentConsoleScreen() {
 private fun ServiceStatusCard(
     isConnected: Boolean,
     isEnabledInSettings: Boolean,
+    hasApiKey: Boolean,
     countdownSeconds: Int,
     countdownLabel: String,
     onOpenSettings: () -> Unit,
+    onOpenAgentSettings: () -> Unit,
     onCancelCountdown: () -> Unit
 ) {
     val containerColor = when {
@@ -605,20 +801,23 @@ private fun ServiceStatusCard(
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
-            val statusDetail = when {
-                isConnected -> "PetAgent can inspect active windows and dispatch gestures."
-                isEnabledInSettings -> "Enabled in system settings; waiting for Android to bind."
-                else -> "Turn on 'PetAgent Accessibility' in Settings -> Accessibility -> Installed apps."
+            val keyNote = if (hasApiKey) {
+                "Gemini API key saved."
+            } else {
+                "Gemini API key not set — tap 'Agent Settings' to paste it."
             }
-            Text(text = statusDetail, style = MaterialTheme.typography.bodySmall)
+            Text(text = keyNote, style = MaterialTheme.typography.bodySmall)
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = onOpenSettings) {
-                    Text("Accessibility Settings")
+                    Text("Accessibility")
+                }
+                OutlinedButton(onClick = onOpenAgentSettings) {
+                    Text("Agent Settings")
                 }
                 if (countdownSeconds > 0) {
                     OutlinedButton(onClick = onCancelCountdown) {
-                        Text("$countdownLabel in ${countdownSeconds}s (Cancel)")
+                        Text("$countdownLabel ${countdownSeconds}s")
                     }
                 }
             }
@@ -684,7 +883,7 @@ private fun PerceptionCard(
             }
 
             val previewText = when {
-                snapshot == null -> "No screen captured yet. Tap 'Dump Now' or 'Dump in 5s' and switch apps."
+                snapshot == null -> "No screen captured yet. Tap 'Dump Now' or 'Dump in 5s'."
                 showCompact -> snapshot.toCompactString()
                 else -> snapshot.toDetailedString()
             }
@@ -706,6 +905,343 @@ private fun PerceptionCard(
                     )
                 )
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ManualActionTesterCard(
+    delayActionsFiveSeconds: Boolean,
+    onDelayChange: (Boolean) -> Unit,
+    elementIndexInput: String,
+    onElementIndexChange: (String) -> Unit,
+    tapXInput: String,
+    onTapXChange: (String) -> Unit,
+    tapYInput: String,
+    onTapYChange: (String) -> Unit,
+    swipeStartXInput: String,
+    onSwipeStartXChange: (String) -> Unit,
+    swipeStartYInput: String,
+    onSwipeStartYChange: (String) -> Unit,
+    swipeEndXInput: String,
+    onSwipeEndXChange: (String) -> Unit,
+    swipeEndYInput: String,
+    onSwipeEndYChange: (String) -> Unit,
+    textToTypeInput: String,
+    onTextToTypeChange: (String) -> Unit,
+    packageNameInput: String,
+    onPackageNameChange: (String) -> Unit,
+    onLaunchAction: (String, suspend () -> Unit) -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Manual Action Tester",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Enable 5s delay to switch to another app before an action runs.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(text = "5s delay", style = MaterialTheme.typography.labelMedium)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Switch(checked = delayActionsFiveSeconds, onCheckedChange = onDelayChange)
+                }
+            }
+
+            Text("System Navigation", style = MaterialTheme.typography.labelLarge)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = { onLaunchAction("Back") { AgentRuntime.performBack() } },
+                    modifier = Modifier.weight(1f)
+                ) { Text("Back") }
+                FilledTonalButton(
+                    onClick = { onLaunchAction("Home") { AgentRuntime.performHome() } },
+                    modifier = Modifier.weight(1f)
+                ) { Text("Home") }
+                FilledTonalButton(
+                    onClick = { onLaunchAction("Recents") { AgentRuntime.performRecents() } },
+                    modifier = Modifier.weight(1f)
+                ) { Text("Recents") }
+            }
+
+            HorizontalDivider()
+
+            Text("Click Element by Compact Index", style = MaterialTheme.typography.labelLarge)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = elementIndexInput,
+                    onValueChange = onElementIndexChange,
+                    label = { Text("Index") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f)
+                )
+                Button(
+                    onClick = {
+                        val idx = elementIndexInput.trim().toIntOrNull()
+                        if (idx == null) {
+                            AgentRuntime.appendInfoLog("CLICK", "Enter a valid integer index.")
+                        } else {
+                            onLaunchAction("Click #$idx") {
+                                AgentRuntime.clickElementByIndex(idx)
+                            }
+                        }
+                    }
+                ) { Text("Click Index") }
+            }
+
+            HorizontalDivider()
+
+            Text("Scroll Active Window", style = MaterialTheme.typography.labelLarge)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = { onLaunchAction("Scroll Forward") { AgentRuntime.scrollForward() } },
+                    modifier = Modifier.weight(1f)
+                ) { Text("Scroll Forward") }
+                FilledTonalButton(
+                    onClick = { onLaunchAction("Scroll Backward") { AgentRuntime.scrollBackward() } },
+                    modifier = Modifier.weight(1f)
+                ) { Text("Scroll Backward") }
+            }
+
+            HorizontalDivider()
+
+            Text("Tap Coordinates (px)", style = MaterialTheme.typography.labelLarge)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = tapXInput,
+                    onValueChange = onTapXChange,
+                    label = { Text("X") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = tapYInput,
+                    onValueChange = onTapYChange,
+                    label = { Text("Y") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f)
+                )
+                Button(
+                    onClick = {
+                        val x = tapXInput.trim().toFloatOrNull()
+                        val y = tapYInput.trim().toFloatOrNull()
+                        if (x == null || y == null) {
+                            AgentRuntime.appendInfoLog("TAP", "Enter valid X and Y coordinates.")
+                        } else {
+                            onLaunchAction("Tap ($x,$y)") { AgentRuntime.tapAt(x, y) }
+                        }
+                    }
+                ) { Text("Tap") }
+            }
+
+            HorizontalDivider()
+
+            Text("Swipe Gesture (px)", style = MaterialTheme.typography.labelLarge)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = swipeStartXInput,
+                    onValueChange = onSwipeStartXChange,
+                    label = { Text("Start X") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = swipeStartYInput,
+                    onValueChange = onSwipeStartYChange,
+                    label = { Text("Start Y") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = swipeEndXInput,
+                    onValueChange = onSwipeEndXChange,
+                    label = { Text("End X") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = swipeEndYInput,
+                    onValueChange = onSwipeEndYChange,
+                    label = { Text("End Y") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f)
+                )
+                Button(
+                    onClick = {
+                        val sx = swipeStartXInput.trim().toFloatOrNull()
+                        val sy = swipeStartYInput.trim().toFloatOrNull()
+                        val ex = swipeEndXInput.trim().toFloatOrNull()
+                        val ey = swipeEndYInput.trim().toFloatOrNull()
+                        if (sx == null || sy == null || ex == null || ey == null) {
+                            AgentRuntime.appendInfoLog("SWIPE", "Enter valid swipe coordinates.")
+                        } else {
+                            onLaunchAction("Swipe") { AgentRuntime.swipe(sx, sy, ex, ey) }
+                        }
+                    }
+                ) { Text("Swipe") }
+            }
+
+            HorizontalDivider()
+
+            Text("Type into Focused Field", style = MaterialTheme.typography.labelLarge)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = textToTypeInput,
+                    onValueChange = onTextToTypeChange,
+                    label = { Text("Text") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                Button(
+                    onClick = {
+                        val text = textToTypeInput
+                        onLaunchAction("Type Text") { AgentRuntime.typeText(text) }
+                    }
+                ) { Text("Type") }
+            }
+
+            HorizontalDivider()
+
+            Text("Open App by Package Name", style = MaterialTheme.typography.labelLarge)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = packageNameInput,
+                    onValueChange = onPackageNameChange,
+                    label = { Text("Package Name") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                Button(
+                    onClick = {
+                        val pkg = packageNameInput
+                        onLaunchAction("Open App") { AgentRuntime.openApp(pkg) }
+                    }
+                ) { Text("Open") }
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                listOf(
+                    "Settings" to "com.android.settings",
+                    "Chrome" to "com.android.chrome",
+                    "Samsung Calc" to "com.sec.android.app.popupcalculator"
+                ).forEach { (label, pkg) ->
+                    OutlinedButton(onClick = { onPackageNameChange(pkg) }) {
+                        Text(label, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalSandboxCard(
+    sandboxClicks: Int,
+    onSandboxClick: () -> Unit,
+    sandboxText: String,
+    onSandboxTextChange: (String) -> Unit,
+    sandboxPassword: String,
+    onSandboxPasswordChange: (String) -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Local Test Sandbox",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "Use these local controls to verify click-by-index, typing, and password redaction.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            FilledTonalButton(onClick = onSandboxClick) {
+                Text("Sandbox Target (clicks: $sandboxClicks)")
+            }
+            OutlinedTextField(
+                value = sandboxText,
+                onValueChange = onSandboxTextChange,
+                label = { Text("Sandbox Input (focus me, then tap Type)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = sandboxPassword,
+                onValueChange = onSandboxPasswordChange,
+                label = { Text("Password Field (verify redacted in dump)") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth()
+            )
         }
     }
 }

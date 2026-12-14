@@ -7,6 +7,13 @@ import android.content.Context
 import android.view.accessibility.AccessibilityManager
 import com.example.tamogachi.agent.action.AccessibilityActionPerformer
 import com.example.tamogachi.agent.action.ActionPerformer
+import com.example.tamogachi.agent.config.AgentSettings
+import com.example.tamogachi.agent.config.AgentSettingsRepository
+import com.example.tamogachi.agent.llm.GeminiLlmClient
+import com.example.tamogachi.agent.logging.TaskRunLogger
+import com.example.tamogachi.agent.logging.TaskRunRecord
+import com.example.tamogachi.agent.loop.AgentLoopController
+import com.example.tamogachi.agent.loop.AgentLoopState
 import com.example.tamogachi.agent.model.ActionResult
 import com.example.tamogachi.agent.model.AgentLogEntry
 import com.example.tamogachi.agent.model.PerceptionStatus
@@ -14,6 +21,7 @@ import com.example.tamogachi.agent.model.ScreenSnapshot
 import com.example.tamogachi.agent.perception.AccessibilityScreenPerceiver
 import com.example.tamogachi.agent.perception.ScreenPerceiver
 import com.example.tamogachi.agent.util.PetLogger
+import com.example.tamogachi.service.AgentForegroundService
 import com.example.tamogachi.service.PetAccessibilityService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,8 +31,8 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Clean facade connecting the Android AccessibilityService with the UI today
- * and the LLM loop / Avatar / Voice modules tomorrow.
+ * Clean facade connecting the Android AccessibilityService and ForegroundService
+ * with the UI, Phase 2 LLM loop, and future Phase 3+ Avatar / Voice / Desktop modules.
  *
  * Implements both [ScreenPerceiver] and [ActionPerformer] so downstream layers
  * never touch [AccessibilityService] directly.
@@ -46,19 +54,71 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     private val _logs = MutableStateFlow<List<AgentLogEntry>>(emptyList())
     val logs: StateFlow<List<AgentLogEntry>> = _logs.asStateFlow()
 
+    private val _fallbackSettings = MutableStateFlow(AgentSettings())
+    private val _fallbackLoopState = MutableStateFlow(AgentLoopState())
+    private val _fallbackRuns = MutableStateFlow<List<TaskRunRecord>>(emptyList())
+
     private val perceiver = AccessibilityScreenPerceiver { serviceRef.get() }
 
     @Volatile
     private var actionPerformer: AccessibilityActionPerformer? = null
 
+    @Volatile
+    private var settingsRepository: AgentSettingsRepository? = null
+
+    @Volatile
+    private var taskRunLogger: TaskRunLogger? = null
+
+    @Volatile
+    private var loopController: AgentLoopController? = null
+
+    val settings: StateFlow<AgentSettings>
+        get() = settingsRepository?.settings ?: _fallbackSettings.asStateFlow()
+
+    val loopState: StateFlow<AgentLoopState>
+        get() = loopController?.state ?: _fallbackLoopState.asStateFlow()
+
+    val savedRuns: StateFlow<List<TaskRunRecord>>
+        get() = taskRunLogger?.recentRuns ?: _fallbackRuns.asStateFlow()
+
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext
-        if (appContextRef.compareAndSet(null, appCtx) || actionPerformer == null) {
-            actionPerformer = AccessibilityActionPerformer(
+        val firstInit = appContextRef.compareAndSet(null, appCtx)
+        if (firstInit || actionPerformer == null) {
+            val performer = AccessibilityActionPerformer(
                 appContext = appCtx,
                 serviceProvider = { serviceRef.get() },
                 perceiver = perceiver
             )
+            val repo = AgentSettingsRepository(appCtx)
+            val logger = TaskRunLogger(appCtx)
+            val llmClient = GeminiLlmClient(
+                apiKeyProvider = { repo.loadApiKey() },
+                modelNameProvider = { repo.currentSettings().modelName }
+            )
+            val controller = AgentLoopController(
+                perceiver = perceiver,
+                actionPerformer = performer,
+                llmClient = llmClient,
+                runLogger = logger,
+                onNotificationUpdate = { title, detail ->
+                    AgentForegroundService.current()?.updateNotification(title, detail)
+                },
+                onRequestForegroundForConfirmation = {
+                    AgentForegroundService.current()?.bringAppToForeground()
+                },
+                onRunFinished = {
+                    AgentForegroundService.current()?.stopForegroundAndSelf()
+                },
+                onActionLogged = { category, success, message ->
+                    appendLog(category = category, success = success, message = message)
+                }
+            )
+
+            actionPerformer = performer
+            settingsRepository = repo
+            taskRunLogger = logger
+            loopController = controller
         }
     }
 
@@ -83,6 +143,74 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             success = false,
             message = "Accessibility service disconnected."
         )
+    }
+
+    // --- Phase 2 Autonomous Task Controls ---
+
+    fun startAutonomousTask(context: Context, goal: String): Boolean {
+        ensureInitialized(context)
+        val cleanGoal = goal.trim()
+        if (cleanGoal.isEmpty()) {
+            appendLog("AGENT", false, "Enter a goal before starting.")
+            return false
+        }
+        if (!_isServiceConnected.value) {
+            appendLog("AGENT", false, "Enable PetAgent Accessibility before starting a task.")
+            return false
+        }
+        val repo = settingsRepository
+        if (repo == null || !repo.currentSettings().hasApiKey) {
+            appendLog("AGENT", false, "Missing Gemini API key. Paste your key in Settings first.")
+            return false
+        }
+
+        appendLog("AGENT", true, "Starting autonomous goal: \"$cleanGoal\"")
+        AgentForegroundService.start(context.applicationContext, cleanGoal)
+        return true
+    }
+
+    internal fun runGoalInsideService(goal: String) {
+        val controller = loopController ?: return
+        val currentSettings = settingsRepository?.currentSettings() ?: AgentSettings()
+        controller.start(goal = goal, settings = currentSettings)
+    }
+
+    fun stopAutonomousTask(context: Context, reason: String = "Stopped by user.") {
+        loopController?.stop(reason)
+        AgentForegroundService.stop(context.applicationContext)
+    }
+
+    internal fun onForegroundStopRequested(reason: String) {
+        loopController?.stop(reason)
+    }
+
+    internal fun onForegroundServiceDestroyed() {
+        val current = loopController?.state?.value
+        if (current?.isRunning == true) {
+            loopController?.stop("Foreground service destroyed.")
+        }
+    }
+
+    fun resolveConfirmation(approved: Boolean) {
+        loopController?.resolveConfirmation(approved)
+    }
+
+    // --- Settings & Saved Runs ---
+
+    fun saveApiKey(rawKey: String) {
+        settingsRepository?.saveApiKey(rawKey)
+    }
+
+    fun clearApiKey() {
+        settingsRepository?.clearApiKey()
+    }
+
+    fun updateSettings(modelName: String, maxSteps: Int, sendScreenshots: Boolean) {
+        settingsRepository?.updateSettings(modelName, maxSteps, sendScreenshots)
+    }
+
+    fun clearSavedRuns() {
+        taskRunLogger?.clearRuns()
     }
 
     /**
@@ -123,6 +251,9 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
         )
         return snapshot
     }
+
+    override suspend fun captureScreenshotBase64(): String? =
+        perceiver.captureScreenshotBase64()
 
     override suspend fun performBack(): ActionResult =
         runAction { it.performBack() }

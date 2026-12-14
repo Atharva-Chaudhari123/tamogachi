@@ -16,6 +16,12 @@ interface ScreenPerceiver {
     fun captureScreen(): ScreenSnapshot
 
     /**
+     * Optionally captures a downscaled JPEG screenshot encoded as base64.
+     * Returns null when unsupported (API < 30), blocked (FLAG_SECURE), or disabled.
+     */
+    suspend fun captureScreenshotBase64(): String? = null
+
+    /**
      * Returns the most recently captured snapshot, if any.
      */
     fun latestSnapshot(): ScreenSnapshot?

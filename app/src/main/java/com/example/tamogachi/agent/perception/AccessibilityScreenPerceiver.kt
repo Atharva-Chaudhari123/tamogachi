@@ -1,14 +1,25 @@
 package com.example.tamogachi.agent.perception
 
 import android.accessibilityservice.AccessibilityService
+import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
+import android.util.Base64
+import android.view.Display
 import android.view.accessibility.AccessibilityNodeInfo
 import com.example.tamogachi.agent.model.ElementBounds
 import com.example.tamogachi.agent.model.PerceptionStatus
 import com.example.tamogachi.agent.model.ScreenSnapshot
 import com.example.tamogachi.agent.util.PetLogger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
+import kotlin.math.roundToInt
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * Android AccessibilityService-backed implementation of [ScreenPerceiver].
@@ -232,8 +243,89 @@ class AccessibilityScreenPerceiver(
         }
     }
 
+    override suspend fun captureScreenshotBase64(): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            PetLogger.d("Screenshot skipped: requires Android 11 (API 30)+.")
+            return null
+        }
+        val service = serviceProvider() ?: return null
+
+        val result = withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS.milliseconds) {
+            suspendCancellableCoroutine<AccessibilityService.ScreenshotResult?> { cont ->
+                try {
+                    service.takeScreenshot(
+                        Display.DEFAULT_DISPLAY,
+                        service.mainExecutor,
+                        object : AccessibilityService.TakeScreenshotCallback {
+                            override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
+                                if (cont.isActive) cont.resume(screenshot)
+                            }
+
+                            override fun onFailure(errorCode: Int) {
+                                PetLogger.w("takeScreenshot failed with code=$errorCode")
+                                if (cont.isActive) cont.resume(null)
+                            }
+                        }
+                    )
+                } catch (e: Throwable) {
+                    PetLogger.w("takeScreenshot threw exception", e)
+                    if (cont.isActive) cont.resume(null)
+                }
+            }
+        } ?: return null
+
+        return withContext(Dispatchers.Default) {
+            encodeScreenshotResultToBase64(result)
+        }
+    }
+
+    private fun encodeScreenshotResultToBase64(
+        screenshot: AccessibilityService.ScreenshotResult
+    ): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val buffer = screenshot.hardwareBuffer
+        var hardwareBitmap: Bitmap? = null
+        var softwareBitmap: Bitmap? = null
+        var scaledBitmap: Bitmap? = null
+        return try {
+            hardwareBitmap = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                ?: return null
+            softwareBitmap = hardwareBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                ?: return null
+
+            val targetBitmap = if (softwareBitmap.width > MAX_SCREENSHOT_WIDTH_PX) {
+                val ratio = MAX_SCREENSHOT_WIDTH_PX.toFloat() / softwareBitmap.width.toFloat()
+                val newH = (softwareBitmap.height * ratio).roundToInt().coerceAtLeast(1)
+                scaledBitmap = Bitmap.createScaledBitmap(
+                    softwareBitmap,
+                    MAX_SCREENSHOT_WIDTH_PX,
+                    newH,
+                    true
+                )
+                scaledBitmap
+            } else {
+                softwareBitmap
+            }
+
+            val out = ByteArrayOutputStream()
+            targetBitmap.compress(Bitmap.CompressFormat.JPEG, SCREENSHOT_JPEG_QUALITY, out)
+            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        } catch (e: Throwable) {
+            PetLogger.w("Failed encoding screenshot to JPEG", e)
+            null
+        } finally {
+            scaledBitmap?.recycle()
+            softwareBitmap?.recycle()
+            hardwareBitmap?.recycle()
+            buffer.close()
+        }
+    }
+
     private companion object {
         const val MAX_TREE_DEPTH = 64
         const val MAX_TRAVERSED_NODES = 1500
+        const val SCREENSHOT_TIMEOUT_MS = 3000L
+        const val MAX_SCREENSHOT_WIDTH_PX = 540
+        const val SCREENSHOT_JPEG_QUALITY = 60
     }
 }

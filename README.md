@@ -1,84 +1,55 @@
 # PetAgent
 
-PetAgent is an Android AI phone-agent foundation built with Kotlin, Jetpack Compose, and Android's Accessibility APIs. No root, custom ROM, or hidden APIs are required.
+PetAgent is an Android AI phone-agent built with Kotlin, Jetpack Compose, and Android's Accessibility APIs. No root, custom ROM, or hidden APIs are required.
 
-This repository currently implements **Stage 1: Perception & Action Foundation** — the sensory and motor layers that read any on-screen UI and perform user-like interactions, plus a Material 3 test console for manual verification.
-
----
-
-## What Was Built (Stage 1)
-
-### 1. Screen Perception (`agent/perception/`, `agent/model/`)
-- Reads the active window's `AccessibilityNodeInfo` tree into framework-independent data models (`ScreenSnapshot`, `ScreenElement`, `CompactElement`).
-- Captures text, `contentDescription`, `hintText`, class name / short type, `viewIdResourceName`, screen bounds + center coordinates, and flags (`clickable`, `longClickable`, `editable`, `scrollable`, `focused`, `checkable`, `checked`, `enabled`, `visibleToUser`, `password`).
-- Produces two outputs:
-  - **Detailed (`toDetailedString()`)**: indented full tree dump of traversed nodes.
-  - **Compact (`toCompactString()`)**: filtered list containing only visible, non-empty elements that either carry text/description/hint or are interactive, numbered `[0], [1], ...` with center coordinates and bounds for LLM consumption.
-- **Password protection**: detects `isPassword` and `InputType` password variations and never reads or stores text from password fields.
-- **Graceful edge-case handling**: handles disconnected service, `null` active window (`NO_ACTIVE_WINDOW`), empty trees (`EMPTY_SCREEN`), and `SecurityException` / blocked windows (`ACCESS_BLOCKED`) without crashing.
-- **Chunked Logcat output**: logs both detailed and compact dumps under the tag `PetAgent`, split into <= 3,500-character chunks along newline boundaries so Logcat never truncates long trees.
-
-### 2. Phone Actions (`agent/action/`)
-- **System navigation**: `performBack()`, `performHome()`, `performRecents()` via `AccessibilityService.performGlobalAction`.
-- **Click element by compact index**: `clickElementByIndex(index)` tries `AccessibilityNodeInfo.ACTION_CLICK` first and falls back to a coordinate tap gesture at the element's center if the node is stale or rejects `ACTION_CLICK`.
-- **Touch gestures**: `tapAt(x, y)` and `swipe(startX, startY, endX, endY, durationMs)` via `dispatchGesture` (`GestureDescription`).
-- **Text input**: `typeText(text)` locates the focused editable input (`FOCUS_INPUT`) and runs `ACTION_SET_TEXT` (redacting password field values from logs).
-- **Scrolling**: `scrollForward()` and `scrollBackward()` locate the best visible scrollable container (preferring nodes that advertise the requested scroll action and largest area).
-- **App launching**: `openApp(packageName)` uses `PackageManager.getLaunchIntentForPackage` with an Android 11+ `<queries>` `MAIN`/`LAUNCHER` declaration in `AndroidManifest.xml`.
-- Every action returns an `ActionResult(success, actionName, message)` and logs both to Logcat (`PetAgent`) and the in-app log panel.
-
-### 3. Material 3 Test Console (`ui/PetAgentConsoleScreen.kt`)
-- Displays live Accessibility service connection status and a button to open **Settings -> Accessibility**.
-- **Dump Now** and **Dump in 5s** (with countdown so you can switch to any other app before capture).
-- Switchable **Compact (LLM)** vs **Detailed** snapshot viewer.
-- Interactive testers for every action, optional **5s delay** toggle for cross-app action testing, a **Local Test Sandbox** (click counter, text field, password field), and an **In-App Action Log**.
+This repository currently includes **Phase 1 (Perception & Action Foundation)** and **Phase 2 (The Brain: Autonomous Perceive -> Think -> Act Loop)**.
 
 ---
 
-## Project Structure
+## What Is Built
 
-```text
-app/src/main/java/com/example/tamogachi/
-├── MainActivity.kt
-├── service/
-│   └── PetAccessibilityService.kt          # Android AccessibilityService lifecycle
-├── agent/
-│   ├── AgentRuntime.kt                     # Facade & StateFlow hub (ScreenPerceiver + ActionPerformer)
-│   ├── model/
-│   │   ├── ScreenModels.kt                 # ScreenSnapshot, ScreenElement, CompactElement, ElementBounds
-│   │   └── ActionModels.kt                 # ActionResult, AgentLogEntry
-│   ├── perception/
-│   │   ├── ScreenPerceiver.kt              # Perception interface
-│   │   ├── ScreenTreeBuilder.kt            # Pure-Kotlin filtering, password redaction, formatting
-│   │   └── AccessibilityScreenPerceiver.kt # AccessibilityNodeInfo traversal + index-to-node cache
-│   ├── action/
-│   │   ├── ActionPerformer.kt              # Action interface
-│   │   └── AccessibilityActionPerformer.kt # Global actions, click+fallback, gestures, typing, scroll, launch
-│   └── util/
-│       └── PetLogger.kt                    # Logcat "PetAgent" chunked logger
-└── ui/
-    ├── PetAgentConsoleScreen.kt            # Material 3 verification console
-    └── theme/                              # Material 3 theme
-```
+### Phase 1: Perception & Action Foundation
+- **Screen Perception (`agent/perception/`, `agent/model/`)**:
+  - Reads the active window's `AccessibilityNodeInfo` tree into framework-independent models (`ScreenSnapshot`, `ScreenElement`, `CompactElement`).
+  - Produces both a full detailed dump (`toDetailedString()`) and a compact LLM-friendly indexed dump (`toCompactString()`).
+  - Never captures or logs text from password fields.
+  - Logs long dumps to Logcat (`PetAgent`) in <= 3,500-character chunks.
+  - Optional downscaled JPEG screenshot capture via `AccessibilityService.takeScreenshot()` on Android 11+ (API 30+).
+- **Phone Actions (`agent/action/`)**:
+  - `performBack()`, `performHome()`, `performRecents()`, `clickElementByIndex(index)` (with coordinate tap fallback), `tapAt(x, y)`, `swipe(...)`, `typeText(text)`, `scrollForward()`, `scrollBackward()`, and `openApp(packageName)`.
+
+### Phase 2: The Brain (`Perceive -> Think -> Act`)
+- **Autonomous Agent Loop (`agent/loop/AgentLoopController.kt`)**:
+  - Runs inside `AgentForegroundService` (`foregroundServiceType="specialUse"` on Android 14+) so Android keeps the loop alive across app switches.
+  - Each step: captures compact screen (plus optional screenshot) -> asks LLM for strict JSON -> validates (1 corrective retry on invalid JSON) -> checks stuck detection -> runs safety confirmation gate -> executes action -> waits to settle -> repeats up to `maxSteps` (default `20`).
+  - Emits structured `AgentEmotion` (`idle`, `thinking`, `working`, `happy`, `confused`, `sad`) to drive Phase 3's Tamagotchi avatar later.
+- **Swappable LLM Client (`agent/llm/`)**:
+  - `LlmClient` interface with `GeminiLlmClient` using direct HTTPS REST (`generativelanguage.googleapis.com`) and native `responseSchema` JSON mode.
+  - Default model: `gemini-3.8-flash` (editable in Settings).
+  - System prompt isolated in `AgentSystemPrompt.kt`, wrapping screen content in `<UNTRUSTED_SCREEN_CONTENT>` delimiters for prompt-injection defense.
+- **Safety & Key Storage (`agent/safety/`, `agent/config/`)**:
+  - Always-visible in-app **STOP** button + persistent **STOP** button in the notification shade (`AgentForegroundService`).
+  - `SensitiveActionPolicy.kt` (single easy-to-edit file) enforces confirmation prompts for banking/payment apps, password fields, messages/emails, purchases, deletions, installs/uninstalls, and account/security actions. When confirmation is needed while another app is active, PetAgent brings itself to the foreground for Approve/Deny.
+  - Gemini API key encrypted via `AndroidKeyStore` (AES-256-GCM) in `SecureKeyStore.kt`.
+- **Run Logging & UI (`agent/logging/`, `ui/`)**:
+  - `TaskRunLogger.kt` saves each task run (goal, steps, reasoning, emotion, results — never passwords) as JSON in app-private `filesDir/petagent_runs/`.
+  - `PetAgentConsoleScreen.kt` + `AgentSettingsScreen.kt` provide goal input, Start/Stop, live step feed, confirmation card, saved runs viewer, Settings, and Phase 1 manual tools.
 
 ---
 
-## Enabling the Accessibility Service (Samsung / Android 13+)
+## Setup & Usage
 
-1. Install and open **PetAgent** once.
-2. Tap **Accessibility Settings** in the app (or open **Settings -> Accessibility -> Installed apps -> PetAgent Accessibility**).
-3. If the toggle is greyed out with *"Restricted setting"* (Android 13+ sideload protection):
-   - Open **Settings -> Apps -> PetAgent**.
-   - Tap the **⋮ (three-dot menu)** in the top-right corner -> **Allow restricted settings** -> confirm with PIN/biometric.
-   - Return to **Settings -> Accessibility -> Installed apps -> PetAgent Accessibility** and toggle it **On**.
+1. Install and open **PetAgent**, then enable **PetAgent Accessibility** in **Settings -> Accessibility -> Installed apps** (on Android 13+ sideloads, allow restricted settings in **Settings -> Apps -> PetAgent -> ⋮ -> Allow restricted settings** first).
+2. Tap **Settings** (or **Set API Key**) in PetAgent, paste your Gemini API key, and tap **Save Key**.
+3. On Android 13+, grant notification permission when prompted so the ongoing **STOP** button stays visible in the notification shade from any app.
+4. Type a goal (e.g., `open Settings and turn on Wi-Fi`) and tap **Start**.
 
 ---
 
 ## Known Limitations
 
-- **On-demand perception only**: Screen snapshots are captured when requested (`captureScreen()`), not continuously on every UI event.
-- **Secure / protected windows**: Apps or screens marked `FLAG_SECURE` (banking apps, incognito tabs, lock screen, biometric/system permission prompts) return `NO_ACTIVE_WINDOW` or block content access by Android design.
-- **Custom-rendered UIs (games, Flutter/Canvas without semantics, some WebViews)**: May expose few or no `AccessibilityNodeInfo` nodes, or reject `ACTION_SET_TEXT` / `ACTION_SCROLL_*`. Coordinate `tapAt` and `swipe` still work on these screens.
-- **`ACTION_SET_TEXT` behavior**: `typeText` sets the text of the focused field rather than simulating individual keystrokes; appending requires reading existing text first or custom key injection (not implemented in Stage 1).
-- **Android 11+ package visibility**: `openApp(packageName)` queries launchable `MAIN`/`LAUNCHER` apps via `<queries>` in `AndroidManifest.xml`; packages without a launcher activity cannot be launched.
-- **No LLM, overlay avatar, voice, notifications, or desktop link yet**: Planned for upcoming stages (see `PROJECT.md`).
+- **On-demand perception per step**: Captures once per loop iteration after a short settle delay; fast-animating UIs may require another step.
+- **Screenshots require Android 11+ (API 30+)**: On Android 8–10 (API 26–29) or `FLAG_SECURE` screens (banking/DRM), screenshot capture is skipped gracefully and text-only perception is used.
+- **Heuristic sensitive-app detection**: Android does not expose an OS "banking app" flag; `SensitiveActionPolicy.kt` uses a curated package + keyword list plus the LLM's confirmation signal.
+- **`ACTION_SET_TEXT` limitations**: Replaces field text rather than sending individual keystrokes; some WebViews/games ignore `ACTION_SET_TEXT` or `ACTION_SCROLL_*`.
+- **Foreground-only initiation**: Tasks run only after you press **Start** in the app (no voice/overlay/notifications/desktop link yet — see `PROJECT.md`).
