@@ -103,6 +103,7 @@ class AgentLoopController(
     private val onActionLogged: (category: String, success: Boolean, message: String) -> Unit,
     private val isOverlayVisibleProvider: () -> Boolean = { false },
     private val onTaskOutcome: (AgentLoopPhase) -> Unit = {},
+    private val onSpeakTaskUpdate: (String) -> Unit = {},
     private val initialSettleDelayMs: Long = INITIAL_SETTLE_MS,
     private val stepSettleDelayMs: Long = STEP_SETTLE_MS
 ) {
@@ -297,6 +298,7 @@ class AgentLoopController(
                     finalPhase = AgentLoopPhase.DONE
                     finalEmotion = AgentEmotion.HAPPY
                     finalMessage = decision.message
+                    onSpeakTaskUpdate("Done. ${decision.message}")
                     break
                 }
 
@@ -318,6 +320,7 @@ class AgentLoopController(
                     finalPhase = AgentLoopPhase.FAILED
                     finalEmotion = AgentEmotion.SAD
                     finalMessage = decision.message
+                    onSpeakTaskUpdate("I couldn't complete that.")
                     break
                 }
 
@@ -373,6 +376,7 @@ class AgentLoopController(
                         "Approval needed (Step $step/$maxSteps)",
                         reasonText
                     )
+                    onSpeakTaskUpdate("Please check the panel for approval.")
                     if (!isOverlayVisibleProvider()) {
                         onRequestForegroundForConfirmation()
                     }
@@ -429,6 +433,12 @@ class AgentLoopController(
                     message = "Step $step/$maxSteps: ${decision.message}"
                 )
                 onNotificationUpdate("PetAgent Step $step/$maxSteps", decision.message)
+                // Never read typed text or password-context updates aloud.
+                if (decision.action != LlmDecision.ACTION_TYPE_TEXT &&
+                    confirmationStatus == null
+                ) {
+                    onSpeakTaskUpdate(decision.message)
+                }
 
                 val actionResult = executeDecision(decision)
                 onActionLogged(actionResult.actionName, actionResult.success, actionResult.message)

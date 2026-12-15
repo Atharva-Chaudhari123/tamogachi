@@ -13,6 +13,11 @@ data class AgentSettings(
     val maxSteps: Int = DEFAULT_MAX_STEPS,
     val sendScreenshots: Boolean = false,
     val confirmationTimeoutSeconds: Int = DEFAULT_CONFIRMATION_TIMEOUT_SECONDS,
+    val voiceOutputEnabled: Boolean = true,
+    val speechSpeed: Float = DEFAULT_SPEECH_SPEED,
+    val recognitionLanguage: String = DEFAULT_RECOGNITION_LANGUAGE,
+    val spokenTaskUpdates: Boolean = false,
+    val conversationMemoryEnabled: Boolean = true,
     val hasApiKey: Boolean = false
 ) {
     companion object {
@@ -23,6 +28,11 @@ data class AgentSettings(
         const val DEFAULT_CONFIRMATION_TIMEOUT_SECONDS = 60
         const val MIN_CONFIRMATION_TIMEOUT_SECONDS = 10
         const val MAX_CONFIRMATION_TIMEOUT_SECONDS = 300
+        const val DEFAULT_SPEECH_SPEED = 1.0f
+        const val MIN_SPEECH_SPEED = 0.6f
+        const val MAX_SPEECH_SPEED = 1.6f
+        const val DEFAULT_RECOGNITION_LANGUAGE = "en-IN"
+        val SUPPORTED_LANGUAGES = listOf("en-IN", "en-US", "hi-IN")
     }
 }
 
@@ -63,7 +73,12 @@ class AgentSettingsRepository(context: Context) {
         modelName: String,
         maxSteps: Int,
         sendScreenshots: Boolean,
-        confirmationTimeoutSeconds: Int = currentSettings().confirmationTimeoutSeconds
+        confirmationTimeoutSeconds: Int = currentSettings().confirmationTimeoutSeconds,
+        voiceOutputEnabled: Boolean = currentSettings().voiceOutputEnabled,
+        speechSpeed: Float = currentSettings().speechSpeed,
+        recognitionLanguage: String = currentSettings().recognitionLanguage,
+        spokenTaskUpdates: Boolean = currentSettings().spokenTaskUpdates,
+        conversationMemoryEnabled: Boolean = currentSettings().conversationMemoryEnabled
     ) {
         val cleanModel = modelName.trim().ifEmpty { AgentSettings.DEFAULT_MODEL_NAME }
         val cleanMaxSteps = maxSteps.coerceIn(AgentSettings.MIN_STEPS, AgentSettings.MAX_STEPS_CAP)
@@ -71,12 +86,23 @@ class AgentSettingsRepository(context: Context) {
             AgentSettings.MIN_CONFIRMATION_TIMEOUT_SECONDS,
             AgentSettings.MAX_CONFIRMATION_TIMEOUT_SECONDS
         )
+        val cleanSpeed = speechSpeed.coerceIn(
+            AgentSettings.MIN_SPEECH_SPEED,
+            AgentSettings.MAX_SPEECH_SPEED
+        )
+        val cleanLang = recognitionLanguage.takeIf { it in AgentSettings.SUPPORTED_LANGUAGES }
+            ?: AgentSettings.DEFAULT_RECOGNITION_LANGUAGE
 
         prefs.edit()
             .putString(KEY_MODEL_NAME, cleanModel)
             .putInt(KEY_MAX_STEPS, cleanMaxSteps)
             .putBoolean(KEY_SEND_SCREENSHOTS, sendScreenshots)
             .putInt(KEY_CONFIRMATION_TIMEOUT_S, cleanTimeout)
+            .putBoolean(KEY_VOICE_OUTPUT_ENABLED, voiceOutputEnabled)
+            .putFloat(KEY_SPEECH_SPEED, cleanSpeed)
+            .putString(KEY_RECOGNITION_LANGUAGE, cleanLang)
+            .putBoolean(KEY_SPOKEN_TASK_UPDATES, spokenTaskUpdates)
+            .putBoolean(KEY_CONVERSATION_MEMORY_ENABLED, conversationMemoryEnabled)
             .apply()
 
         refresh()
@@ -118,6 +144,14 @@ class AgentSettingsRepository(context: Context) {
             AgentSettings.MIN_CONFIRMATION_TIMEOUT_SECONDS,
             AgentSettings.MAX_CONFIRMATION_TIMEOUT_SECONDS
         )
+        val voiceOut = prefs.getBoolean(KEY_VOICE_OUTPUT_ENABLED, true)
+        val speed = prefs.getFloat(KEY_SPEECH_SPEED, AgentSettings.DEFAULT_SPEECH_SPEED)
+            .coerceIn(AgentSettings.MIN_SPEECH_SPEED, AgentSettings.MAX_SPEECH_SPEED)
+        val lang = prefs.getString(KEY_RECOGNITION_LANGUAGE, AgentSettings.DEFAULT_RECOGNITION_LANGUAGE)
+            ?.takeIf { it in AgentSettings.SUPPORTED_LANGUAGES }
+            ?: AgentSettings.DEFAULT_RECOGNITION_LANGUAGE
+        val spokenUpdates = prefs.getBoolean(KEY_SPOKEN_TASK_UPDATES, false)
+        val memoryEnabled = prefs.getBoolean(KEY_CONVERSATION_MEMORY_ENABLED, true)
         val hasKey = secureKeyStore.hasApiKey()
 
         return AgentSettings(
@@ -125,6 +159,11 @@ class AgentSettingsRepository(context: Context) {
             maxSteps = steps,
             sendScreenshots = screenshots,
             confirmationTimeoutSeconds = timeoutSeconds,
+            voiceOutputEnabled = voiceOut,
+            speechSpeed = speed,
+            recognitionLanguage = lang,
+            spokenTaskUpdates = spokenUpdates,
+            conversationMemoryEnabled = memoryEnabled,
             hasApiKey = hasKey
         )
     }
@@ -135,6 +174,11 @@ class AgentSettingsRepository(context: Context) {
         const val KEY_MAX_STEPS = "max_steps"
         const val KEY_SEND_SCREENSHOTS = "send_screenshots"
         const val KEY_CONFIRMATION_TIMEOUT_S = "confirmation_timeout_seconds"
+        const val KEY_VOICE_OUTPUT_ENABLED = "voice_output_enabled"
+        const val KEY_SPEECH_SPEED = "speech_speed"
+        const val KEY_RECOGNITION_LANGUAGE = "recognition_language"
+        const val KEY_SPOKEN_TASK_UPDATES = "spoken_task_updates"
+        const val KEY_CONVERSATION_MEMORY_ENABLED = "conversation_memory_enabled"
         const val KEY_OVERLAY_X = "overlay_x"
         const val KEY_OVERLAY_Y = "overlay_y"
         const val KEY_OVERLAY_RIGHT = "overlay_snapped_right"

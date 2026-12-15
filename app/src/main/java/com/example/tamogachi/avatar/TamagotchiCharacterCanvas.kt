@@ -73,6 +73,17 @@ fun TamagotchiCharacter(
                 )
             }
 
+            // Listening halo when microphone is active
+            if (params.expression == AvatarExpression.LISTENING) {
+                val micHaloRadius = baseRadius * (1.18f + 0.18f * params.listeningPulse)
+                drawCircle(
+                    color = Color(0xFF00B0FF).copy(alpha = 0.35f + 0.4f * params.listeningPulse),
+                    radius = micHaloRadius,
+                    center = center,
+                    style = Stroke(width = 3.5.dp.toPx())
+                )
+            }
+
             val bodyColor = resolveBodyColor(params)
             val outlineColor = Color(0xFF1A252B)
 
@@ -198,6 +209,7 @@ fun TamagotchiCharacter(
 
 private fun resolveBodyColor(params: AvatarRenderParams): Color = when (params.expression) {
     AvatarExpression.ATTENTION -> Color(0xFFFFD54F)
+    AvatarExpression.LISTENING -> Color(0xFF64E2FF)
     AvatarExpression.HAPPY -> Color(0xFF7CE8C6)
     AvatarExpression.SAD -> Color(0xFF8AB4D0)
     AvatarExpression.SLEEPING -> Color(0xFF9FB8C4)

@@ -22,11 +22,13 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -34,6 +36,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -47,6 +50,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.tamogachi.agent.AgentRuntime
 import com.example.tamogachi.agent.config.AgentSettings
+import java.util.Locale
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -63,6 +68,19 @@ fun AgentSettingsScreen(
         mutableStateOf(settings.confirmationTimeoutSeconds.toString())
     }
     var sendScreenshots by remember(settings.sendScreenshots) { mutableStateOf(settings.sendScreenshots) }
+    var voiceOutputEnabled by remember(settings.voiceOutputEnabled) {
+        mutableStateOf(settings.voiceOutputEnabled)
+    }
+    var speechSpeed by remember(settings.speechSpeed) { mutableFloatStateOf(settings.speechSpeed) }
+    var recognitionLanguage by remember(settings.recognitionLanguage) {
+        mutableStateOf(settings.recognitionLanguage)
+    }
+    var spokenTaskUpdates by remember(settings.spokenTaskUpdates) {
+        mutableStateOf(settings.spokenTaskUpdates)
+    }
+    var conversationMemoryEnabled by remember(settings.conversationMemoryEnabled) {
+        mutableStateOf(settings.conversationMemoryEnabled)
+    }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
     var hasNotificationPermission by remember {
@@ -285,6 +303,131 @@ fun AgentSettingsScreen(
                         )
                     }
 
+                    HorizontalDivider()
+
+                    Text(
+                        text = "Voice & Conversation",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Voice output (Text-to-Speech)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "Pet speaks replies aloud and animates its mouth in sync.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = voiceOutputEnabled,
+                            onCheckedChange = { voiceOutputEnabled = it }
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "Speech speed: ${String.format(Locale.US, "%.2fx", speechSpeed)}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Slider(
+                            value = speechSpeed,
+                            onValueChange = {
+                                speechSpeed = ((it * 20f).roundToInt() / 20f)
+                            },
+                            valueRange = AgentSettings.MIN_SPEECH_SPEED..AgentSettings.MAX_SPEECH_SPEED
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Recognition language",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AgentSettings.SUPPORTED_LANGUAGES.forEach { tag ->
+                                val label = when (tag) {
+                                    "en-IN" -> "English (India)"
+                                    "en-US" -> "English (US)"
+                                    "hi-IN" -> "Hindi (India)"
+                                    else -> tag
+                                }
+                                FilterChip(
+                                    selected = recognitionLanguage == tag,
+                                    onClick = { recognitionLanguage = tag },
+                                    label = { Text(label) }
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Spoken task updates",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "Off by default. Speaks brief progress notes while running tasks; never speaks typed text or passwords.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = spokenTaskUpdates,
+                            onCheckedChange = { spokenTaskUpdates = it }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Conversation memory (in-memory)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "Keeps the last several chat turns in RAM for conversational context. Cleared on restart.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = conversationMemoryEnabled,
+                            onCheckedChange = { conversationMemoryEnabled = it }
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            AgentRuntime.clearConversationMemory()
+                            statusBanner = "Conversation memory cleared."
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Clear Conversation Memory")
+                    }
+
                     Button(
                         onClick = {
                             val parsedSteps = maxStepsInput.trim().toIntOrNull()
@@ -295,15 +438,19 @@ fun AgentSettingsScreen(
                                 modelName = modelNameInput,
                                 maxSteps = parsedSteps,
                                 sendScreenshots = sendScreenshots,
-                                confirmationTimeoutSeconds = parsedTimeout
+                                confirmationTimeoutSeconds = parsedTimeout,
+                                voiceOutputEnabled = voiceOutputEnabled,
+                                speechSpeed = speechSpeed,
+                                recognitionLanguage = recognitionLanguage,
+                                spokenTaskUpdates = spokenTaskUpdates,
+                                conversationMemoryEnabled = conversationMemoryEnabled
                             )
                             statusBanner = "Settings saved (model=${modelNameInput.trim()}, " +
-                                "maxSteps=${parsedSteps.coerceIn(AgentSettings.MIN_STEPS, AgentSettings.MAX_STEPS_CAP)}, " +
-                                "confirmTimeout=${parsedTimeout.coerceIn(AgentSettings.MIN_CONFIRMATION_TIMEOUT_SECONDS, AgentSettings.MAX_CONFIRMATION_TIMEOUT_SECONDS)}s)."
+                                "lang=$recognitionLanguage, voice=$voiceOutputEnabled)."
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Save Model & Loop Settings")
+                        Text("Save Model, Loop & Voice Settings")
                     }
                 }
             }

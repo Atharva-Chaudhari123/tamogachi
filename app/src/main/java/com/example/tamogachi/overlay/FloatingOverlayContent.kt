@@ -12,10 +12,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -46,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import com.example.tamogachi.agent.loop.AgentLoopPhase
 import com.example.tamogachi.agent.loop.AgentLoopState
 import com.example.tamogachi.agent.pet.PetStats
+import com.example.tamogachi.agent.voice.VoiceUiState
 import com.example.tamogachi.avatar.AvatarExpression
 import com.example.tamogachi.avatar.AvatarStateMapper
 import com.example.tamogachi.avatar.TamagotchiCharacter
@@ -70,7 +74,9 @@ fun FloatingOverlayContent(
     panelMode: OverlayPanelMode,
     expression: AvatarExpression,
     loopState: AgentLoopState,
+    voiceState: VoiceUiState,
     petStats: PetStats,
+    hasMicPermission: Boolean,
     confirmationSecondsRemaining: Int?,
     onBlobTap: () -> Unit,
     onBlobLongPress: () -> Unit,
@@ -81,6 +87,10 @@ fun FloatingOverlayContent(
     onStopTask: () -> Unit,
     onApproveConfirmation: () -> Unit,
     onDenyConfirmation: () -> Unit,
+    onMicTap: () -> Unit,
+    onCancelPendingSpokenTask: () -> Unit,
+    onStopSpeaking: () -> Unit,
+    onGrantMicPermission: () -> Unit,
     onCollapse: () -> Unit,
     onHideOverlay: () -> Unit,
     onOpenMainApp: () -> Unit
@@ -88,7 +98,8 @@ fun FloatingOverlayContent(
     TamogachiTheme {
         val renderParams = rememberAvatarRenderParams(
             expression = expression,
-            petStats = petStats
+            petStats = petStats,
+            speechWordPulse = voiceState.speechWordPulse
         )
 
         var goalText by remember { mutableStateOf("") }
@@ -107,20 +118,24 @@ fun FloatingOverlayContent(
                             params = renderParams,
                             modifier = Modifier.size(74.dp)
                         )
-                        if (loopState.isRunning) {
+                        if (loopState.isRunning || voiceState.isListening || voiceState.isSpeaking) {
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
-                                color = if (loopState.phase == AgentLoopPhase.WAITING_CONFIRMATION) {
-                                    MaterialTheme.colorScheme.error
-                                } else {
-                                    MaterialTheme.colorScheme.primaryContainer
+                                color = when {
+                                    loopState.phase == AgentLoopPhase.WAITING_CONFIRMATION ->
+                                        MaterialTheme.colorScheme.error
+                                    voiceState.isListening ->
+                                        MaterialTheme.colorScheme.tertiaryContainer
+                                    else ->
+                                        MaterialTheme.colorScheme.primaryContainer
                                 }
                             ) {
                                 Text(
-                                    text = if (loopState.phase == AgentLoopPhase.WAITING_CONFIRMATION) {
-                                        "APPROVE?"
-                                    } else {
-                                        "${loopState.currentStep}/${loopState.maxSteps}"
+                                    text = when {
+                                        loopState.phase == AgentLoopPhase.WAITING_CONFIRMATION -> "APPROVE?"
+                                        voiceState.isListening -> "MIC..."
+                                        voiceState.isSpeaking -> "SPEAKING"
+                                        else -> "${loopState.currentStep}/${loopState.maxSteps}"
                                     },
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                     style = MaterialTheme.typography.labelSmall,
@@ -189,7 +204,7 @@ fun FloatingOverlayContent(
 
             OverlayPanelMode.EXPANDED_PANEL -> {
                 Card(
-                    modifier = Modifier.width(296.dp),
+                    modifier = Modifier.width(308.dp),
                     elevation = CardDefaults.cardElevation(defaultElevation = 10.dp),
                     colors = CardDefaults.cardColors(
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
@@ -199,7 +214,7 @@ fun FloatingOverlayContent(
                         modifier = Modifier.padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        // Header with draggable avatar + expression + collapse
+                        // Header: character + expression + current mode badge + collapse
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -218,7 +233,7 @@ fun FloatingOverlayContent(
                                 )
                                 Column {
                                     Text(
-                                        text = "PetAgent • ${expression.label}",
+                                        text = "${voiceState.currentModeLabel} • ${expression.label}",
                                         style = MaterialTheme.typography.labelLarge,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
@@ -236,9 +251,116 @@ fun FloatingOverlayContent(
                             }
                         }
 
+                        // Visible voice / TTS error banner
+                        if (!voiceState.voiceError.isNullOrBlank()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(MaterialTheme.colorScheme.errorContainer)
+                                    .padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = voiceState.voiceError,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                if (!hasMicPermission) {
+                                    FilledTonalButton(onClick = onGrantMicPermission) {
+                                        Text("Grant Mic in App")
+                                    }
+                                }
+                            }
+                        }
+
+                        // Listening banner
+                        if (voiceState.isListening) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(MaterialTheme.colorScheme.primaryContainer)
+                                    .padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Listening... speak now",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                if (voiceState.partialTranscript.isNotBlank()) {
+                                    Text(
+                                        text = "\"${voiceState.partialTranscript}\"",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
+                            }
+                        }
+
+                        // 3-second cancel countdown for recognized spoken task
+                        val pendingSpoken = voiceState.pendingSpokenTask
+                        if (pendingSpoken != null) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(MaterialTheme.colorScheme.secondaryContainer)
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Task recognized • Starting in ${pendingSpoken.secondsRemaining}s",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    text = "Goal: ${pendingSpoken.goal}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                OutlinedButton(
+                                    onClick = onCancelPendingSpokenTask,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Cancel Task")
+                                }
+                            }
+                        }
+
+                        // Scrollable recent conversation transcript
+                        if (voiceState.transcriptHistory.isNotEmpty()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 108.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                    .padding(8.dp)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                voiceState.transcriptHistory.takeLast(6).forEach { msg ->
+                                    val prefix = if (msg.isUser) {
+                                        "You"
+                                    } else {
+                                        msg.modeLabel?.let { "Pet [$it]" } ?: "Pet"
+                                    }
+                                    Text(
+                                        text = "$prefix: ${msg.text}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = if (msg.isUser) FontWeight.Medium else FontWeight.Normal
+                                    )
+                                }
+                            }
+                        }
+
                         val pending = loopState.pendingConfirmation
                         if (pending != null) {
-                            // Confirmation prompt right inside the character's panel
+                            // Confirmation prompt (manual Approve tap only; never voice-approved)
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -297,31 +419,44 @@ fun FloatingOverlayContent(
                                 }
                             }
                         } else if (loopState.isRunning) {
-                            // Live status + big STOP button while running
                             Text(
                                 text = "Step ${loopState.currentStep}/${loopState.maxSteps}: ${loopState.statusMessage}",
                                 style = MaterialTheme.typography.bodySmall,
-                                maxLines = 3,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Button(
-                                onClick = onStopTask,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(46.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.error,
-                                    contentColor = MaterialTheme.colorScheme.onError
-                                )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text(
-                                    text = "STOP AGENT",
-                                    fontWeight = FontWeight.Bold
-                                )
+                                FilledTonalButton(
+                                    onClick = onMicTap,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(if (voiceState.isListening) "Cancel Mic" else "Mic")
+                                }
+                                Button(
+                                    onClick = onStopTask,
+                                    modifier = Modifier
+                                        .weight(1.4f)
+                                        .height(44.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.error,
+                                        contentColor = MaterialTheme.colorScheme.onError
+                                    )
+                                ) {
+                                    Text(
+                                        text = "STOP AGENT",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                         } else {
-                            // Idle / finished state: goal input + Start + Open/Hide shortcuts
-                            if (loopState.statusMessage.isNotBlank() && loopState.phase != AgentLoopPhase.IDLE) {
+                            // Idle / chat / finished panel: Mic + goal box + Start
+                            if (loopState.statusMessage.isNotBlank() &&
+                                loopState.phase != AgentLoopPhase.IDLE &&
+                                voiceState.transcriptHistory.isEmpty()
+                            ) {
                                 Text(
                                     text = loopState.statusMessage,
                                     style = MaterialTheme.typography.bodySmall,
@@ -334,14 +469,26 @@ fun FloatingOverlayContent(
                                 value = goalText,
                                 onValueChange = { goalText = it },
                                 label = { Text("Goal for PetAgent") },
-                                placeholder = { Text("e.g. open Settings") },
+                                placeholder = { Text("Type a task or tap Mic to talk") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
+                                FilledTonalButton(
+                                    onClick = if (hasMicPermission) onMicTap else onGrantMicPermission,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        when {
+                                            !hasMicPermission -> "Grant Mic"
+                                            voiceState.isListening -> "Cancel"
+                                            else -> "Mic"
+                                        }
+                                    )
+                                }
                                 Button(
                                     onClick = {
                                         val clean = goalText.trim()
@@ -349,22 +496,26 @@ fun FloatingOverlayContent(
                                             onStartGoal(clean)
                                         }
                                     },
-                                    enabled = goalText.isNotBlank(),
+                                    enabled = goalText.isNotBlank() && pendingSpoken == null,
                                     modifier = Modifier.weight(1f)
                                 ) {
                                     Text("Start")
                                 }
-                                OutlinedButton(
-                                    onClick = onOpenMainApp,
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Main App")
-                                }
                             }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.End
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
+                                if (voiceState.isSpeaking) {
+                                    TextButton(onClick = onStopSpeaking) {
+                                        Text("Mute Speech")
+                                    }
+                                } else {
+                                    TextButton(onClick = onOpenMainApp) {
+                                        Text("Main App")
+                                    }
+                                }
                                 TextButton(onClick = onHideOverlay) {
                                     Text("Hide Pet")
                                 }
@@ -377,11 +528,6 @@ fun FloatingOverlayContent(
     }
 }
 
-/**
- * Reliable single-pointer tap / long-press / drag detector using Android raw screen
- * coordinates (`MotionEvent.rawX` / `rawY`) so dragging a WindowManager window never
- * oscillates or confuses a tiny finger wobble with a drag.
- */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun DraggableAvatarBlob(

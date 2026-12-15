@@ -1,28 +1,37 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Required for LLM API calls -->
+    <!-- Required for LLM API calls and cloud speech recognition when used -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- Required for running the agent loop inside a foreground service (Android 9+ / 14+) -->
+    <!-- Required for running the agent loop, overlay, and voice inside a foreground service -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <!-- Required on Android 13+ (API 33+) so the notification-shade Stop button is visible -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Required for the floating Tamagotchi overlay over other apps -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-    <!-- Short haptic buzz when confirmation is needed -->
+    <!-- Short haptic buzz for confirmation and push-to-talk cue -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Required for push-to-talk voice input (only active while user taps Mic) -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <!--
         Android 11+ (API 30+) package visibility:
-        Declaring a MAIN/LAUNCHER intent query lets PetAgent resolve and open
-        user-installed launcher apps via PackageManager.getLaunchIntentForPackage()
-        without requesting QUERY_ALL_PACKAGES.
+        - MAIN/LAUNCHER lets openApp() launch installed user apps.
+        - RecognitionService / TTS_SERVICE lets SpeechRecognizer and TextToSpeech
+          discover the device's system voice engines cleanly.
     -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
     </queries>
 
@@ -67,17 +76,16 @@
         </service>
 
         <!--
-            Foreground service hosting the autonomous Perceive -> Think -> Act loop
-            so Android keeps the loop alive when PetAgent switches to other apps
-            and exposes a persistent Stop button in the notification shade.
+            Foreground service hosting the floating face, voice session, and
+            autonomous Perceive -> Think -> Act loop.
         -->
         <service
             android:name=".service.AgentForegroundService"
             android:exported="false"
-            android:foregroundServiceType="specialUse">
+            android:foregroundServiceType="specialUse|microphone">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="User-initiated interactive UI agent executing step-by-step screen automation with an ongoing Stop notification." />
+                android:value="User-initiated interactive UI agent executing step-by-step screen automation and on-demand voice companion interaction." />
         </service>
     </application>
 

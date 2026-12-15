@@ -27,18 +27,17 @@ import kotlin.time.Duration.Companion.milliseconds
 /**
  * Produces smooth, battery-friendly [AvatarRenderParams] for [expression] and [petStats].
  *
- * Transitions between states use `animateFloatAsState` springs/tweens so changes
- * feel organic rather than snapping abruptly.
+ * When [expression] is [AvatarExpression.TALKING], [speechWordPulse] modulates the mouth
+ * in sync with `UtteranceProgressListener.onRangeStart` callbacks.
  */
 @Composable
 fun rememberAvatarRenderParams(
     expression: AvatarExpression,
-    petStats: PetStats
+    petStats: PetStats,
+    speechWordPulse: Int = 0
 ): AvatarRenderParams {
     val transition = rememberInfiniteTransition(label = "avatar_cycle")
 
-    // Single lightweight master clock (0..1 every 2.4s) to drive subtle periodic motions
-    // without spawning many separate animation runners.
     val cycle by transition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
@@ -49,18 +48,16 @@ fun rememberAvatarRenderParams(
         label = "master_cycle"
     )
 
-    // Fast pulse for talking / attention / busy micro-motion
     val fastCycle by transition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 650, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 520, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "fast_cycle"
     )
 
-    // Random natural blink controller (skipped while sleeping/happy/sad-closed)
     var blinkFactor by remember { mutableFloatStateOf(1f) }
     LaunchedEffect(expression) {
         if (expression == AvatarExpression.SLEEPING) {
@@ -83,6 +80,7 @@ fun rememberAvatarRenderParams(
     val targetBreath = when (expression) {
         AvatarExpression.SLEEPING -> 1f + 0.035f * waveSlow
         AvatarExpression.IDLE -> 1f + (if (petStats.isTired) 0.028f else 0.022f) * waveSlow
+        AvatarExpression.LISTENING -> 1f + 0.042f * fastCycle
         AvatarExpression.WORKING -> 1f + 0.03f * sin(fastCycle * twoPi)
         AvatarExpression.ATTENTION -> 1f + 0.055f * fastCycle
         else -> 1f + 0.02f * waveSlow
@@ -90,6 +88,7 @@ fun rememberAvatarRenderParams(
 
     val targetBob = when (expression) {
         AvatarExpression.IDLE -> if (petStats.isTired) 1.5f * waveSlow else 2.5f * waveSlow
+        AvatarExpression.LISTENING -> -1.8f
         AvatarExpression.WORKING -> 2.8f * sin(cycle * twoPi * 2f)
         AvatarExpression.THINKING -> 2.0f * waveSlow
         AvatarExpression.SLEEPING -> 1.2f * waveSlow
@@ -106,6 +105,7 @@ fun rememberAvatarRenderParams(
     val targetTilt = when (expression) {
         AvatarExpression.CONFUSED -> -11f
         AvatarExpression.THINKING -> 5f
+        AvatarExpression.LISTENING -> 4f
         AvatarExpression.WORKING -> 4f * waveSlow
         AvatarExpression.ATTENTION -> 6f * (fastCycle * 2f - 1f)
         else -> 0f
@@ -128,21 +128,21 @@ fun rememberAvatarRenderParams(
         AvatarExpression.SLEEPING -> 0f
         AvatarExpression.HAPPY -> 0.1f
         AvatarExpression.SAD -> 0.65f
+        AvatarExpression.LISTENING -> 1.0f
         AvatarExpression.IDLE -> if (petStats.isTired) 0.58f else 1f
         else -> 1f
     } * blinkFactor
 
-    val targetLeftScale = when (expression) {
-        AvatarExpression.CONFUSED -> 1.18f
-        else -> 1f
-    }
-    val targetRightScale = when (expression) {
-        AvatarExpression.CONFUSED -> 0.78f
-        else -> 1f
-    }
+    val targetLeftScale = if (expression == AvatarExpression.CONFUSED) 1.18f else 1f
+    val targetRightScale = if (expression == AvatarExpression.CONFUSED) 0.78f else 1f
 
+    // When talking, combine TTS word-range pulses with subtle continuous mouth motion
     val targetMouthOpen = when (expression) {
-        AvatarExpression.TALKING -> 0.15f + 0.75f * fastCycle
+        AvatarExpression.TALKING -> {
+            val pulseBoost = if (speechWordPulse % 2 == 0) 0.85f else 0.38f
+            val basePulse = 0.28f + 0.58f * fastCycle
+            (basePulse * 0.55f + pulseBoost * 0.45f).coerceIn(0.22f, 0.98f)
+        }
         AvatarExpression.HAPPY -> 0.45f
         AvatarExpression.ATTENTION -> 0.35f + 0.35f * fastCycle
         AvatarExpression.WORKING -> 0.15f
@@ -162,10 +162,9 @@ fun rememberAvatarRenderParams(
         else -> 0.25f
     }
 
-    // Smooth transitions between states
     val springSpec = spring<Float>(stiffness = Spring.StiffnessMediumLow)
-    val smoothBreath by animateFloatAsState(targetBreath, tween(180), label = "breath")
-    val smoothBob by animateFloatAsState(targetBob, tween(180), label = "bob")
+    val smoothBreath by animateFloatAsState(targetBreath, tween(160), label = "breath")
+    val smoothBob by animateFloatAsState(targetBob, tween(160), label = "bob")
     val smoothBounce by animateFloatAsState(targetBounce, tween(140), label = "bounce")
     val smoothTilt by animateFloatAsState(targetTilt, springSpec, label = "tilt")
     val smoothLookX by animateFloatAsState(targetLookX, springSpec, label = "lookX")
@@ -183,7 +182,7 @@ fun rememberAvatarRenderParams(
         springSpec,
         label = "sadDroop"
     )
-    val smoothMouthOpen by animateFloatAsState(targetMouthOpen, tween(90), label = "mouthOpen")
+    val smoothMouthOpen by animateFloatAsState(targetMouthOpen, tween(70), label = "mouthOpen")
     val smoothMouthSmile by animateFloatAsState(targetMouthSmile, springSpec, label = "mouthSmile")
     val smoothTear by animateFloatAsState(
         if (expression == AvatarExpression.SAD) 1f else 0f,
@@ -199,6 +198,11 @@ fun rememberAvatarRenderParams(
         if (expression == AvatarExpression.ATTENTION) fastCycle else 0f,
         tween(120),
         label = "attention"
+    )
+    val smoothListening by animateFloatAsState(
+        if (expression == AvatarExpression.LISTENING) fastCycle else 0f,
+        tween(120),
+        label = "listening"
     )
 
     return AvatarRenderParams(
@@ -221,6 +225,7 @@ fun rememberAvatarRenderParams(
         sleepZProgress = if (expression == AvatarExpression.SLEEPING) cycle else 0f,
         confusedMarkAlpha = smoothConfusedMark,
         attentionPulse = smoothAttention,
+        listeningPulse = smoothListening,
         isTired = petStats.isTired,
         isBored = petStats.isBored
     )

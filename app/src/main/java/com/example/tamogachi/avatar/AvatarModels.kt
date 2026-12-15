@@ -11,6 +11,7 @@ import com.example.tamogachi.agent.pet.PetStats
  */
 enum class AvatarExpression(val label: String) {
     IDLE("idle"),
+    LISTENING("listening"),
     THINKING("thinking"),
     WORKING("working"),
     HAPPY("happy"),
@@ -23,8 +24,6 @@ enum class AvatarExpression(val label: String) {
 
 /**
  * Normalized, art-agnostic animation frame parameters consumed by [TamagotchiCharacter].
- * Separating these parameters from drawing code lets you swap Canvas art for
- * Rive or sprite sheets in a future phase without changing state or animation logic.
  */
 data class AvatarRenderParams(
     val expression: AvatarExpression,
@@ -46,12 +45,13 @@ data class AvatarRenderParams(
     val sleepZProgress: Float,
     val confusedMarkAlpha: Float,
     val attentionPulse: Float,
+    val listeningPulse: Float,
     val isTired: Boolean,
     val isBored: Boolean
 )
 
 /**
- * Pure mapper from agent loop state + pet stats + inactivity/override -> [AvatarExpression].
+ * Pure mapper from agent loop state + voice state + pet stats -> [AvatarExpression].
  */
 object AvatarStateMapper {
 
@@ -59,9 +59,23 @@ object AvatarStateMapper {
         loopState: AgentLoopState,
         isSleeping: Boolean,
         postTaskHoldActive: Boolean,
-        previewOverride: AvatarExpression?
+        previewOverride: AvatarExpression?,
+        isSpeaking: Boolean = false,
+        isListening: Boolean = false,
+        isRouting: Boolean = false,
+        hasVoiceError: Boolean = false,
+        chatEmotion: AgentEmotion? = null
     ): AvatarExpression {
         if (previewOverride != null) return previewOverride
+
+        if (loopState.phase == AgentLoopPhase.WAITING_CONFIRMATION) {
+            return AvatarExpression.ATTENTION
+        }
+
+        if (isSpeaking) return AvatarExpression.TALKING
+        if (isListening) return AvatarExpression.LISTENING
+        if (isRouting) return AvatarExpression.THINKING
+        if (hasVoiceError && !loopState.isRunning) return AvatarExpression.CONFUSED
 
         return when (loopState.phase) {
             AgentLoopPhase.WAITING_CONFIRMATION -> AvatarExpression.ATTENTION
@@ -84,8 +98,7 @@ object AvatarStateMapper {
             }
             AgentLoopPhase.DONE -> {
                 if (postTaskHoldActive) AvatarExpression.HAPPY
-                else if (isSleeping) AvatarExpression.SLEEPING
-                else AvatarExpression.IDLE
+                else mapIdleOrChat(chatEmotion, isSleeping)
             }
             AgentLoopPhase.FAILED -> {
                 if (postTaskHoldActive) {
@@ -94,17 +107,27 @@ object AvatarStateMapper {
                     } else {
                         AvatarExpression.SAD
                     }
-                } else if (isSleeping) {
-                    AvatarExpression.SLEEPING
                 } else {
-                    AvatarExpression.IDLE
+                    mapIdleOrChat(chatEmotion, isSleeping)
                 }
             }
             AgentLoopPhase.IDLE,
-            AgentLoopPhase.STOPPED -> {
-                if (isSleeping) AvatarExpression.SLEEPING else AvatarExpression.IDLE
+            AgentLoopPhase.STOPPED -> mapIdleOrChat(chatEmotion, isSleeping)
+        }
+    }
+
+    private fun mapIdleOrChat(chatEmotion: AgentEmotion?, isSleeping: Boolean): AvatarExpression {
+        if (chatEmotion != null) {
+            return when (chatEmotion) {
+                AgentEmotion.HAPPY -> AvatarExpression.HAPPY
+                AgentEmotion.CONFUSED -> AvatarExpression.CONFUSED
+                AgentEmotion.SAD -> AvatarExpression.SAD
+                AgentEmotion.THINKING -> AvatarExpression.THINKING
+                AgentEmotion.WORKING -> AvatarExpression.WORKING
+                AgentEmotion.IDLE -> AvatarExpression.IDLE
             }
         }
+        return if (isSleeping) AvatarExpression.SLEEPING else AvatarExpression.IDLE
     }
 
     fun moodLabel(stats: PetStats): String = when {

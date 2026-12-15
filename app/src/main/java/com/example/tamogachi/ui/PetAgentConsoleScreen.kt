@@ -50,6 +50,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -81,6 +82,7 @@ import com.example.tamogachi.agent.loop.PendingConfirmation
 import com.example.tamogachi.agent.model.AgentLogEntry
 import com.example.tamogachi.agent.model.ScreenSnapshot
 import com.example.tamogachi.agent.pet.PetStats
+import com.example.tamogachi.agent.voice.VoiceUiState
 import com.example.tamogachi.avatar.AvatarExpression
 import com.example.tamogachi.avatar.AvatarStateMapper
 import com.example.tamogachi.avatar.TamagotchiCharacter
@@ -101,7 +103,9 @@ private enum class ConsoleTab {
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun PetAgentConsoleScreen() {
+fun PetAgentConsoleScreen(
+    requestMicTrigger: Int = 0
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
@@ -115,6 +119,7 @@ fun PetAgentConsoleScreen() {
     val isOverlayVisible by AgentRuntime.isOverlayVisible.collectAsState()
     val petStats by AgentRuntime.petStats.collectAsState()
     val previewOverride by AgentRuntime.previewOverride.collectAsState()
+    val voiceState by AgentRuntime.voiceState.collectAsState()
 
     var showSettingsScreen by remember { mutableStateOf(false) }
 
@@ -144,9 +149,26 @@ fun PetAgentConsoleScreen() {
         }
     }
 
+    var hasMicPermission by remember {
+        mutableStateOf(AgentRuntime.hasRecordAudioPermission(context))
+    }
+
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { /* Starting the foreground service continues either way */ }
+
+    val micLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasMicPermission = granted
+        AgentRuntime.onMicPermissionResult(context, granted)
+    }
+
+    LaunchedEffect(requestMicTrigger) {
+        if (requestMicTrigger > 0) {
+            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
 
     var selectedTab by remember { mutableStateOf(ConsoleTab.AGENT_AND_RUNS) }
     var goalInput by remember { mutableStateOf("open Settings and turn on Wi-Fi") }
@@ -256,7 +278,7 @@ fun PetAgentConsoleScreen() {
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "Phase 3: Face & Brain • ${settings.modelName}",
+                            text = "Phase 4: Voice, Face & Brain • ${settings.modelName}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -327,6 +349,7 @@ fun PetAgentConsoleScreen() {
                 hasOverlayPermission = hasOverlayPermission,
                 isOverlayVisible = isOverlayVisible,
                 loopState = loopState,
+                voiceState = voiceState,
                 petStats = petStats,
                 previewOverride = previewOverride,
                 onGrantOverlayPermission = ::openOverlayPermissionSettings,
@@ -335,8 +358,23 @@ fun PetAgentConsoleScreen() {
                     AgentRuntime.showOverlay(context)
                 },
                 onHidePet = { AgentRuntime.hideOverlay(context) },
-                onPetTap = { AgentRuntime.recordPetInteraction() },
+                onPetTap = {
+                    AgentRuntime.stopSpeaking()
+                    AgentRuntime.recordPetInteraction()
+                },
                 onSelectPreview = { expr -> AgentRuntime.setPreviewExpression(expr) }
+            )
+
+            VoiceCompanionCard(
+                voiceState = voiceState,
+                hasMicPermission = AgentRuntime.hasRecordAudioPermission(context) || hasMicPermission,
+                recognitionLanguage = settings.recognitionLanguage,
+                onRequestMic = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                onStartListening = { AgentRuntime.startVoiceListening(context) },
+                onCancelListening = { AgentRuntime.cancelVoiceListening() },
+                onStopSpeaking = { AgentRuntime.stopSpeaking() },
+                onCancelPendingTask = { AgentRuntime.cancelPendingSpokenTask() },
+                onSubmitText = { text -> AgentRuntime.submitSpokenOrChatText(context, text) }
             )
 
             // Phase 2 Autonomous Goal Runner
@@ -1378,6 +1416,7 @@ private fun FloatingFaceAndPetCard(
     hasOverlayPermission: Boolean,
     isOverlayVisible: Boolean,
     loopState: AgentLoopState,
+    voiceState: VoiceUiState,
     petStats: PetStats,
     previewOverride: AvatarExpression?,
     onGrantOverlayPermission: () -> Unit,
@@ -1390,11 +1429,17 @@ private fun FloatingFaceAndPetCard(
         loopState = loopState,
         isSleeping = false,
         postTaskHoldActive = loopState.phase == AgentLoopPhase.DONE || loopState.phase == AgentLoopPhase.FAILED,
+        isSpeaking = voiceState.isSpeaking,
+        isListening = voiceState.isListening,
+        isRouting = voiceState.isRouting,
+        hasVoiceError = !voiceState.voiceError.isNullOrBlank(),
+        chatEmotion = voiceState.lastChatEmotion,
         previewOverride = previewOverride
     )
     val renderParams = rememberAvatarRenderParams(
         expression = activeExpression,
-        petStats = petStats
+        petStats = petStats,
+        speechWordPulse = voiceState.speechWordPulse
     )
 
     Card(
@@ -1496,6 +1541,209 @@ private fun FloatingFaceAndPetCard(
                         onClick = { onSelectPreview(expr) },
                         label = { Text(expr.label) }
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceCompanionCard(
+    voiceState: VoiceUiState,
+    hasMicPermission: Boolean,
+    recognitionLanguage: String,
+    onRequestMic: () -> Unit,
+    onStartListening: () -> Unit,
+    onCancelListening: () -> Unit,
+    onStopSpeaking: () -> Unit,
+    onCancelPendingTask: () -> Unit,
+    onSubmitText: (String) -> Unit
+) {
+    var typedInput by remember { mutableStateOf("") }
+
+    val modeLabel = when {
+        voiceState.isListening -> "Listening ($recognitionLanguage)"
+        voiceState.isRouting -> "Thinking"
+        voiceState.pendingSpokenTask != null -> "Task Starting"
+        voiceState.currentModeLabel.isNotBlank() -> "Mode: ${voiceState.currentModeLabel}"
+        else -> "Mode: Chat"
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Voice & Chat Companion",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = modeLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            if (!hasMicPermission) {
+                Text(
+                    text = "Microphone permission is off. Grant it to talk to the pet (audio stays in the system recognizer; no recordings are saved).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            voiceState.voiceError?.let { err ->
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp)
+                    )
+                }
+            }
+
+            voiceState.pendingSpokenTask?.let { pending ->
+                Surface(
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Starting spoken task in ${pending.secondsRemaining}s:",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = pending.goal,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        OutlinedButton(
+                            onClick = onCancelPendingTask,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Cancel Spoken Task")
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        when {
+                            !hasMicPermission -> onRequestMic()
+                            voiceState.isListening -> onCancelListening()
+                            else -> onStartListening()
+                        }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        when {
+                            !hasMicPermission -> "Grant Mic"
+                            voiceState.isListening -> "Cancel Mic"
+                            else -> "Tap to Talk"
+                        }
+                    )
+                }
+                if (voiceState.isSpeaking) {
+                    OutlinedButton(
+                        onClick = onStopSpeaking,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Stop Voice")
+                    }
+                }
+            }
+
+            if (voiceState.lastTranscript.isNotBlank()) {
+                Text(
+                    text = "Heard: \"${voiceState.lastTranscript}\"",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = typedInput,
+                    onValueChange = { typedInput = it },
+                    label = { Text("Type chat or spoken command") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                FilledTonalButton(
+                    onClick = {
+                        val trimmed = typedInput.trim()
+                        if (trimmed.isNotEmpty()) {
+                            typedInput = ""
+                            onSubmitText(trimmed)
+                        }
+                    }
+                ) {
+                    Text("Send")
+                }
+            }
+
+            if (voiceState.transcriptHistory.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .verticalScroll(rememberScrollState())
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    voiceState.transcriptHistory.forEach { msg ->
+                        val prefix = if (msg.isUser) "You" else "Pet"
+                        Text(
+                            text = "$prefix: ${msg.text}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = if (msg.isUser) FontWeight.Medium else FontWeight.Normal,
+                            color = if (msg.isUser) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                    }
                 }
             }
         }

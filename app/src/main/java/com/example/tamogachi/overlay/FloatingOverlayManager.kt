@@ -21,12 +21,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import com.example.tamogachi.MainActivity
+import com.example.tamogachi.agent.AgentRuntime
 import com.example.tamogachi.agent.config.AgentSettingsRepository
 import com.example.tamogachi.agent.config.OverlayPosition
 import com.example.tamogachi.agent.loop.AgentLoopPhase
 import com.example.tamogachi.agent.loop.AgentLoopState
 import com.example.tamogachi.agent.pet.PetRepository
 import com.example.tamogachi.agent.util.PetLogger
+import com.example.tamogachi.agent.voice.VoiceUiState
 import com.example.tamogachi.avatar.AvatarExpression
 import com.example.tamogachi.avatar.AvatarStateMapper
 import kotlinx.coroutines.CoroutineScope
@@ -44,27 +46,23 @@ import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * Manages the floating Tamagotchi [ComposeView] inside [WindowManager].
- *
- * Key responsibilities:
- * - Hosts Compose safely using [OverlayLifecycleOwner].
- * - Uses `WRAP_CONTENT` sizing (never full-screen) + `FLAG_NOT_FOCUSABLE` when
- *   collapsed so outside touches and Accessibility perception go straight to the
- *   underlying app.
- * - Supports temporary `FLAG_NOT_TOUCHABLE` passthrough during synthetic agent
- *   gestures and temporary `View.INVISIBLE` hiding during API 30+ screenshots.
- * - Auto-expands on `WAITING_CONFIRMATION` with a short vibration and timeout countdown.
  */
 class FloatingOverlayManager(
     private val appContext: Context,
     private val settingsRepository: AgentSettingsRepository,
     private val petRepository: PetRepository,
     private val loopStateFlow: StateFlow<AgentLoopState>,
+    private val voiceStateFlow: StateFlow<VoiceUiState>,
     private val previewOverrideFlow: StateFlow<AvatarExpression?>,
     private val onStartGoal: (String) -> Unit,
     private val onStopTask: () -> Unit,
     private val onApproveConfirmation: () -> Unit,
     private val onDenyConfirmation: () -> Unit,
-    private val onHideRequested: () -> Unit
+    private val onHideRequested: () -> Unit,
+    private val onMicTap: () -> Unit,
+    private val onCancelPendingSpokenTask: () -> Unit,
+    private val onStopSpeaking: () -> Unit,
+    private val onGrantMicPermission: () -> Unit
 ) {
     private val windowManager = appContext.getSystemService(WindowManager::class.java)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -112,7 +110,10 @@ class FloatingOverlayManager(
             } else {
                 safeBounds.left
             }
-            collapsedY = saved.y.coerceIn(safeBounds.top, (safeBounds.bottom - blobSizePx).coerceAtLeast(safeBounds.top))
+            collapsedY = saved.y.coerceIn(
+                safeBounds.top,
+                (safeBounds.bottom - blobSizePx).coerceAtLeast(safeBounds.top)
+            )
         } else {
             isSnappedRight = true
             collapsedX = safeBounds.right - blobSizePx
@@ -128,6 +129,7 @@ class FloatingOverlayManager(
             setContent {
                 val mode by panelMode.collectAsState()
                 val loop by loopStateFlow.collectAsState()
+                val voice by voiceStateFlow.collectAsState()
                 val pet by petRepository.stats.collectAsState()
                 val sleeping by isSleeping.collectAsState()
                 val postHold by postTaskHoldActive.collectAsState()
@@ -138,14 +140,21 @@ class FloatingOverlayManager(
                     loopState = loop,
                     isSleeping = sleeping,
                     postTaskHoldActive = postHold,
-                    previewOverride = overrideExpr
+                    previewOverride = overrideExpr,
+                    isSpeaking = voice.isSpeaking,
+                    isListening = voice.isListening,
+                    isRouting = voice.isRouting,
+                    hasVoiceError = !voice.voiceError.isNullOrBlank(),
+                    chatEmotion = voice.lastChatEmotion
                 )
 
                 FloatingOverlayContent(
                     panelMode = mode,
                     expression = expression,
                     loopState = loop,
+                    voiceState = voice,
                     petStats = pet,
+                    hasMicPermission = AgentRuntime.hasRecordAudioPermission(appContext),
                     confirmationSecondsRemaining = remainingSecs,
                     onBlobTap = ::handleBlobTap,
                     onBlobLongPress = ::handleBlobLongPress,
@@ -170,6 +179,23 @@ class FloatingOverlayManager(
                         wakeUp()
                         setPanelMode(OverlayPanelMode.COLLAPSED)
                         onDenyConfirmation()
+                    },
+                    onMicTap = {
+                        wakeUp()
+                        onMicTap()
+                    },
+                    onCancelPendingSpokenTask = {
+                        wakeUp()
+                        onCancelPendingSpokenTask()
+                    },
+                    onStopSpeaking = {
+                        wakeUp()
+                        onStopSpeaking()
+                    },
+                    onGrantMicPermission = {
+                        wakeUp()
+                        setPanelMode(OverlayPanelMode.COLLAPSED)
+                        onGrantMicPermission()
                     },
                     onCollapse = {
                         wakeUp()
@@ -265,7 +291,6 @@ class FloatingOverlayManager(
         withContext(Dispatchers.Main.immediate) {
             composeView?.visibility = View.INVISIBLE
         }
-        // Give SurfaceFlinger one frame to drop the overlay before takeScreenshot().
         delay(45.milliseconds)
         return try {
             block()
@@ -280,13 +305,18 @@ class FloatingOverlayManager(
         temporarilyNonTouchable = nonTouchable
         val view = composeView ?: return
         val params = layoutParams ?: return
-        val focusable = shouldBeFocusable(panelMode.value, loopStateFlow.value) && !nonTouchable
+        val focusable = shouldBeFocusable(panelMode.value, loopStateFlow.value, voiceStateFlow.value) && !nonTouchable
         params.flags = buildFlags(focusable = focusable, nonTouchable = nonTouchable)
         runCatching { windowManager.updateViewLayout(view, params) }
     }
 
     private fun handleBlobTap() {
         wakeUp()
+        // If pet is speaking, tapping the character stops speech immediately.
+        if (voiceStateFlow.value.isSpeaking) {
+            onStopSpeaking()
+            return
+        }
         val loop = loopStateFlow.value
         if (!loop.isRunning) {
             petRepository.recordUserInteraction()
@@ -301,6 +331,9 @@ class FloatingOverlayManager(
 
     private fun handleBlobLongPress() {
         wakeUp()
+        if (voiceStateFlow.value.isSpeaking) {
+            onStopSpeaking()
+        }
         setPanelMode(OverlayPanelMode.LONG_PRESS_MENU)
     }
 
@@ -379,27 +412,35 @@ class FloatingOverlayManager(
                 params.y = collapsedY.coerceIn(safe.top, (safe.bottom - menuH).coerceAtLeast(safe.top))
             }
             OverlayPanelMode.EXPANDED_PANEL -> {
-                val panelW = dpToPx(296)
-                val panelH = dpToPx(280)
+                val panelW = dpToPx(308)
+                val panelH = dpToPx(360)
                 params.x = collapsedX.coerceIn(safe.left, (safe.right - panelW).coerceAtLeast(safe.left))
                 params.y = collapsedY.coerceIn(safe.top, (safe.bottom - panelH).coerceAtLeast(safe.top))
             }
         }
 
-        val focusable = shouldBeFocusable(mode, loopStateFlow.value) && !temporarilyNonTouchable
+        val focusable = shouldBeFocusable(mode, loopStateFlow.value, voiceStateFlow.value) && !temporarilyNonTouchable
         params.flags = buildFlags(focusable = focusable, nonTouchable = temporarilyNonTouchable)
         runCatching { windowManager.updateViewLayout(view, params) }
     }
 
-    private fun shouldBeFocusable(mode: OverlayPanelMode, loopState: AgentLoopState): Boolean {
-        // Only take input focus when expanded for typing a goal while idle.
-        return mode == OverlayPanelMode.EXPANDED_PANEL && !loopState.isRunning
+    private fun shouldBeFocusable(
+        mode: OverlayPanelMode,
+        loopState: AgentLoopState,
+        voiceState: VoiceUiState
+    ): Boolean {
+        return mode == OverlayPanelMode.EXPANDED_PANEL &&
+            !loopState.isRunning &&
+            !voiceState.isListening &&
+            !voiceState.isRouting &&
+            voiceState.pendingSpokenTask == null
     }
 
     private fun startStateWatcher() {
         watcherJob?.cancel()
         watcherJob = scope.launch {
             var prevPhase = loopStateFlow.value.phase
+
             launch {
                 loopStateFlow.collect { state ->
                     val newPhase = state.phase
@@ -407,29 +448,35 @@ class FloatingOverlayManager(
                         onPhaseTransition(prevPhase, newPhase)
                         prevPhase = newPhase
                     }
-                    // Keep focusability synced when loop transitions from idle -> running
-                    if (panelMode.value == OverlayPanelMode.EXPANDED_PANEL && !temporarilyNonTouchable) {
-                        val view = composeView
-                        val params = layoutParams
-                        if (view != null && params != null) {
-                            val wantFocus = shouldBeFocusable(panelMode.value, state)
-                            val desired = buildFlags(focusable = wantFocus, nonTouchable = false)
-                            if (params.flags != desired) {
-                                params.flags = desired
-                                runCatching { windowManager.updateViewLayout(view, params) }
-                            }
-                        }
-                    }
+                    syncFocusability()
                 }
             }
 
-            // Lightweight inactivity + passive pet recovery ticker
+            launch {
+                voiceStateFlow.collect { voice ->
+                    if (voice.isListening || voice.isSpeaking || voice.isRouting || voice.pendingSpokenTask != null) {
+                        wakeUp()
+                    }
+                    if ((voice.pendingSpokenTask != null || !voice.voiceError.isNullOrBlank()) &&
+                        panelMode.value == OverlayPanelMode.COLLAPSED
+                    ) {
+                        setPanelMode(OverlayPanelMode.EXPANDED_PANEL)
+                    }
+                    syncFocusability()
+                }
+            }
+
             var tickCount = 0
             while (true) {
                 delay(10_000L.milliseconds)
                 tickCount++
-                val running = loopStateFlow.value.isRunning
-                if (running) {
+                val voice = voiceStateFlow.value
+                val busy = loopStateFlow.value.isRunning ||
+                    voice.isListening ||
+                    voice.isSpeaking ||
+                    voice.isRouting ||
+                    voice.pendingSpokenTask != null
+                if (busy) {
                     wakeUp()
                 } else {
                     val idleForMs = System.currentTimeMillis() - lastActivityMs
@@ -438,8 +485,21 @@ class FloatingOverlayManager(
                     }
                 }
                 if (tickCount % 6 == 0) {
-                    petRepository.applyPassiveTick(isAgentRunning = running)
+                    petRepository.applyPassiveTick(isAgentRunning = busy)
                 }
+            }
+        }
+    }
+
+    private fun syncFocusability() {
+        if (panelMode.value == OverlayPanelMode.EXPANDED_PANEL && !temporarilyNonTouchable) {
+            val view = composeView ?: return
+            val params = layoutParams ?: return
+            val wantFocus = shouldBeFocusable(panelMode.value, loopStateFlow.value, voiceStateFlow.value)
+            val desired = buildFlags(focusable = wantFocus, nonTouchable = false)
+            if (params.flags != desired) {
+                params.flags = desired
+                runCatching { windowManager.updateViewLayout(view, params) }
             }
         }
     }
