@@ -24,6 +24,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -49,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import com.example.tamogachi.agent.loop.AgentLoopPhase
 import com.example.tamogachi.agent.loop.AgentLoopState
 import com.example.tamogachi.agent.pet.PetStats
+import com.example.tamogachi.agent.voice.LiveSessionPhase
 import com.example.tamogachi.agent.voice.VoiceUiState
 import com.example.tamogachi.avatar.AvatarExpression
 import com.example.tamogachi.avatar.AvatarStateMapper
@@ -99,7 +101,8 @@ fun FloatingOverlayContent(
         val renderParams = rememberAvatarRenderParams(
             expression = expression,
             petStats = petStats,
-            speechWordPulse = voiceState.speechWordPulse
+            speechWordPulse = voiceState.speechWordPulse,
+            speechAudioLevel = voiceState.speechAudioLevel
         )
 
         var goalText by remember { mutableStateOf("") }
@@ -118,7 +121,7 @@ fun FloatingOverlayContent(
                             params = renderParams,
                             modifier = Modifier.size(74.dp)
                         )
-                        if (loopState.isRunning || voiceState.isListening || voiceState.isSpeaking) {
+                        if (loopState.isRunning || voiceState.isLiveSessionActive || voiceState.isListening || voiceState.isSpeaking) {
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
                                 color = when {
@@ -133,8 +136,10 @@ fun FloatingOverlayContent(
                                 Text(
                                     text = when {
                                         loopState.phase == AgentLoopPhase.WAITING_CONFIRMATION -> "APPROVE?"
-                                        voiceState.isListening -> "MIC..."
+                                        voiceState.activeToolName != null -> "ACTION"
                                         voiceState.isSpeaking -> "SPEAKING"
+                                        voiceState.isLiveSessionActive -> "LIVE"
+                                        voiceState.isListening -> "MIC..."
                                         else -> "${loopState.currentStep}/${loopState.maxSteps}"
                                     },
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -274,8 +279,12 @@ fun FloatingOverlayContent(
                             }
                         }
 
-                        // Listening banner
-                        if (voiceState.isListening) {
+                        // Live connection / Listening banner
+                        if (voiceState.isLiveSessionActive ||
+                            voiceState.isListening ||
+                            voiceState.livePhase == LiveSessionPhase.CONNECTING ||
+                            voiceState.livePhase == LiveSessionPhase.RECONNECTING
+                        ) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -285,11 +294,27 @@ fun FloatingOverlayContent(
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text(
-                                    text = "Listening... speak now",
+                                    text = when {
+                                        voiceState.activeToolName != null ->
+                                            "Running tool: ${voiceState.activeToolName}"
+                                        voiceState.isLiveSessionActive ->
+                                            "Gemini Live: ${voiceState.livePhase.label}"
+                                        else ->
+                                            voiceState.livePhase.label
+                                    },
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
+                                if (voiceState.isLiveSessionActive && !voiceState.isMicMuted) {
+                                    LinearProgressIndicator(
+                                        progress = { voiceState.micAudioLevel.coerceIn(0.02f, 1f) },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                    )
+                                }
                                 if (voiceState.partialTranscript.isNotBlank()) {
                                     Text(
                                         text = "\"${voiceState.partialTranscript}\"",
@@ -484,8 +509,10 @@ fun FloatingOverlayContent(
                                     Text(
                                         when {
                                             !hasMicPermission -> "Grant Mic"
+                                            voiceState.isLiveSessionActive -> "End Live"
+                                            voiceState.livePhase == LiveSessionPhase.CONNECTING -> "Cancel"
                                             voiceState.isListening -> "Cancel"
-                                            else -> "Mic"
+                                            else -> "Live Mic"
                                         }
                                     )
                                 }

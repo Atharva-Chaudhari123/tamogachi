@@ -10,6 +10,9 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 data class AgentSettings(
     val modelName: String = DEFAULT_MODEL_NAME,
+    val liveModelName: String = DEFAULT_LIVE_MODEL_NAME,
+    val liveVoiceName: String = DEFAULT_LIVE_VOICE_NAME,
+    val liveAutoReconnect: Boolean = true,
     val maxSteps: Int = DEFAULT_MAX_STEPS,
     val sendScreenshots: Boolean = false,
     val confirmationTimeoutSeconds: Int = DEFAULT_CONFIRMATION_TIMEOUT_SECONDS,
@@ -22,6 +25,9 @@ data class AgentSettings(
 ) {
     companion object {
         const val DEFAULT_MODEL_NAME = "gemini-3.8-flash"
+        const val DEFAULT_LIVE_MODEL_NAME = "gemini-4-live"
+        const val DEFAULT_LIVE_VOICE_NAME = "Aoede"
+        val SUPPORTED_LIVE_VOICES = listOf("Aoede", "Puck", "Kore", "Charon", "Fenrir")
         const val DEFAULT_MAX_STEPS = 20
         const val MIN_STEPS = 1
         const val MAX_STEPS_CAP = 50
@@ -78,9 +84,15 @@ class AgentSettingsRepository(context: Context) {
         speechSpeed: Float = currentSettings().speechSpeed,
         recognitionLanguage: String = currentSettings().recognitionLanguage,
         spokenTaskUpdates: Boolean = currentSettings().spokenTaskUpdates,
-        conversationMemoryEnabled: Boolean = currentSettings().conversationMemoryEnabled
+        conversationMemoryEnabled: Boolean = currentSettings().conversationMemoryEnabled,
+        liveModelName: String = currentSettings().liveModelName,
+        liveVoiceName: String = currentSettings().liveVoiceName,
+        liveAutoReconnect: Boolean = currentSettings().liveAutoReconnect
     ) {
         val cleanModel = modelName.trim().ifEmpty { AgentSettings.DEFAULT_MODEL_NAME }
+        val cleanLiveModel = liveModelName.trim().ifEmpty { AgentSettings.DEFAULT_LIVE_MODEL_NAME }
+        val cleanLiveVoice = liveVoiceName.trim().takeIf { it in AgentSettings.SUPPORTED_LIVE_VOICES }
+            ?: AgentSettings.DEFAULT_LIVE_VOICE_NAME
         val cleanMaxSteps = maxSteps.coerceIn(AgentSettings.MIN_STEPS, AgentSettings.MAX_STEPS_CAP)
         val cleanTimeout = confirmationTimeoutSeconds.coerceIn(
             AgentSettings.MIN_CONFIRMATION_TIMEOUT_SECONDS,
@@ -95,6 +107,9 @@ class AgentSettingsRepository(context: Context) {
 
         prefs.edit()
             .putString(KEY_MODEL_NAME, cleanModel)
+            .putString(KEY_LIVE_MODEL_NAME, cleanLiveModel)
+            .putString(KEY_LIVE_VOICE_NAME, cleanLiveVoice)
+            .putBoolean(KEY_LIVE_AUTO_RECONNECT, liveAutoReconnect)
             .putInt(KEY_MAX_STEPS, cleanMaxSteps)
             .putBoolean(KEY_SEND_SCREENSHOTS, sendScreenshots)
             .putInt(KEY_CONFIRMATION_TIMEOUT_S, cleanTimeout)
@@ -134,6 +149,14 @@ class AgentSettingsRepository(context: Context) {
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: AgentSettings.DEFAULT_MODEL_NAME
+        val liveModel = prefs.getString(KEY_LIVE_MODEL_NAME, null)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: AgentSettings.DEFAULT_LIVE_MODEL_NAME
+        val liveVoice = prefs.getString(KEY_LIVE_VOICE_NAME, AgentSettings.DEFAULT_LIVE_VOICE_NAME)
+            ?.takeIf { it in AgentSettings.SUPPORTED_LIVE_VOICES }
+            ?: AgentSettings.DEFAULT_LIVE_VOICE_NAME
+        val liveReconnect = prefs.getBoolean(KEY_LIVE_AUTO_RECONNECT, true)
         val steps = prefs.getInt(KEY_MAX_STEPS, AgentSettings.DEFAULT_MAX_STEPS)
             .coerceIn(AgentSettings.MIN_STEPS, AgentSettings.MAX_STEPS_CAP)
         val screenshots = prefs.getBoolean(KEY_SEND_SCREENSHOTS, false)
@@ -156,6 +179,9 @@ class AgentSettingsRepository(context: Context) {
 
         return AgentSettings(
             modelName = model,
+            liveModelName = liveModel,
+            liveVoiceName = liveVoice,
+            liveAutoReconnect = liveReconnect,
             maxSteps = steps,
             sendScreenshots = screenshots,
             confirmationTimeoutSeconds = timeoutSeconds,
@@ -171,6 +197,9 @@ class AgentSettingsRepository(context: Context) {
     private companion object {
         const val PREFS_NAME = "pet_agent_settings"
         const val KEY_MODEL_NAME = "model_name"
+        const val KEY_LIVE_MODEL_NAME = "live_model_name"
+        const val KEY_LIVE_VOICE_NAME = "live_voice_name"
+        const val KEY_LIVE_AUTO_RECONNECT = "live_auto_reconnect"
         const val KEY_MAX_STEPS = "max_steps"
         const val KEY_SEND_SCREENSHOTS = "send_screenshots"
         const val KEY_CONFIRMATION_TIMEOUT_S = "confirmation_timeout_seconds"

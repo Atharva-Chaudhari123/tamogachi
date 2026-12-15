@@ -55,14 +55,31 @@ data class PendingSpokenTask(
     val secondsRemaining: Int
 )
 
+enum class LiveSessionPhase(val label: String) {
+    OFFLINE("Offline"),
+    CONNECTING("Connecting..."),
+    LISTENING("Listening"),
+    THINKING("Thinking..."),
+    SPEAKING("Speaking"),
+    EXECUTING_TOOL("Running Action"),
+    RECONNECTING("Reconnecting..."),
+    ERROR("Live Error")
+}
+
 data class VoiceUiState(
     val isListening: Boolean = false,
     val isRouting: Boolean = false,
     val isSpeaking: Boolean = false,
+    val isLiveSessionActive: Boolean = false,
+    val isMicMuted: Boolean = false,
+    val livePhase: LiveSessionPhase = LiveSessionPhase.OFFLINE,
+    val activeToolName: String? = null,
+    val micAudioLevel: Float = 0f,
+    val speechAudioLevel: Float = 0f,
     val speechWordPulse: Int = 0,
     val partialTranscript: String = "",
     val lastTranscript: String = "",
-    val currentModeLabel: String = "Idle",
+    val currentModeLabel: String = "Offline",
     val pendingSpokenTask: PendingSpokenTask? = null,
     val transcriptHistory: List<ChatMessage> = emptyList(),
     val voiceError: String? = null,

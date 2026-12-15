@@ -30,8 +30,19 @@ import com.example.tamogachi.agent.pet.PetStats
 import com.example.tamogachi.agent.util.PetLogger
 import com.example.tamogachi.agent.voice.ChatMessage
 import com.example.tamogachi.agent.voice.ConversationMemory
+import com.example.tamogachi.agent.voice.GeminiLiveClient
 import com.example.tamogachi.agent.voice.GeminiVoiceRouterClient
+import com.example.tamogachi.agent.voice.LiveAudioEngine
+import com.example.tamogachi.agent.voice.LiveConnectOutcome
+import com.example.tamogachi.agent.voice.LiveConnectionState
+import com.example.tamogachi.agent.voice.LiveFunctionCall
+import com.example.tamogachi.agent.voice.LiveServerEvent
+import com.example.tamogachi.agent.voice.LiveSessionPhase
+import com.example.tamogachi.agent.voice.LiveSfxSynthesizer
+import com.example.tamogachi.agent.voice.LiveToolExecutor
+import com.example.tamogachi.agent.voice.LiveToolResponseItem
 import com.example.tamogachi.agent.voice.PendingSpokenTask
+import com.example.tamogachi.agent.voice.PetSoundEffects
 import com.example.tamogachi.agent.voice.SpeechInputManager
 import com.example.tamogachi.agent.voice.SpeechOutputManager
 import com.example.tamogachi.agent.voice.VoiceCommandMatcher
@@ -131,10 +142,35 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     private var speechOutputManager: SpeechOutputManager? = null
 
     @Volatile
+    private var liveAudioEngine: LiveAudioEngine? = null
+
+    @Volatile
+    private var petSoundEffects: PetSoundEffects? = null
+
+    @Volatile
+    private var geminiLiveClient: GeminiLiveClient? = null
+
+    @Volatile
+    private var liveToolExecutor: LiveToolExecutor? = null
+
+    @Volatile
     private var pendingTaskJob: Job? = null
 
     @Volatile
     private var chatEmotionHoldJob: Job? = null
+
+    @Volatile
+    private var activeLiveToolJob: Job? = null
+
+    @Volatile
+    private var activeInputTranscriptId: Long? = null
+
+    @Volatile
+    private var activeOutputTranscriptId: Long? = null
+
+    private var activeInputTranscriptBuffer = StringBuilder()
+    private var activeOutputTranscriptBuffer = StringBuilder()
+    private val cancelledToolCallIds = mutableSetOf<String>()
 
     val settings: StateFlow<AgentSettings>
         get() = settingsRepository?.settings ?: _fallbackSettings.asStateFlow()
@@ -275,8 +311,9 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                 onDenyConfirmation = { resolveConfirmation(false) },
                 onHideRequested = { hideOverlay(appCtx) },
                 onMicTap = {
-                    if (_voiceState.value.isListening) {
-                        cancelVoiceListening()
+                    val state = _voiceState.value
+                    if (state.isLiveSessionActive || state.livePhase == LiveSessionPhase.CONNECTING) {
+                        stopLiveVoice(appCtx)
                     } else {
                         startVoiceListening(appCtx)
                     }
@@ -286,9 +323,108 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                 onGrantMicPermission = { openAppForMicPermission(appCtx) }
             )
 
+            val soundEffects = PetSoundEffects(
+                isEnabledProvider = { repo.currentSettings().voiceOutputEnabled },
+                audioSessionIdProvider = { liveAudioEngine?.currentAudioSessionId() ?: 0 }
+            )
+
+            val audioEngine = LiveAudioEngine(
+                appContext = appCtx,
+                onCapturedAudioChunkBase64 = { base64Pcm, rms ->
+                    geminiLiveClient?.sendAudioChunkBase64(base64Pcm)
+                    val smoothed = (rms * 5f).coerceIn(0f, 1f)
+                    if (kotlin.math.abs(smoothed - _voiceState.value.micAudioLevel) > 0.04f) {
+                        _voiceState.update { it.copy(micAudioLevel = smoothed) }
+                    }
+                },
+                onUserSpeechEndedLocal = {
+                    if (_voiceState.value.isLiveSessionActive &&
+                        !_voiceState.value.isSpeaking &&
+                        _voiceState.value.livePhase == LiveSessionPhase.LISTENING
+                    ) {
+                        soundEffects.play(LiveSfxSynthesizer.EffectType.SPEECH_END_CHIRP)
+                        _voiceState.update {
+                            it.copy(
+                                livePhase = LiveSessionPhase.THINKING,
+                                currentModeLabel = "Live: Thinking..."
+                            )
+                        }
+                        AgentForegroundService.current()?.refreshNotificationForCurrentState()
+                    }
+                },
+                onSpeakingStateChanged = { speaking, level ->
+                    _voiceState.update { prev ->
+                        val nextPhase = when {
+                            !prev.isLiveSessionActive -> LiveSessionPhase.OFFLINE
+                            speaking -> LiveSessionPhase.SPEAKING
+                            prev.activeToolName != null -> LiveSessionPhase.EXECUTING_TOOL
+                            else -> LiveSessionPhase.LISTENING
+                        }
+                        prev.copy(
+                            isSpeaking = speaking,
+                            speechAudioLevel = if (speaking) level else 0f,
+                            speechWordPulse = if (speaking) prev.speechWordPulse + 1 else prev.speechWordPulse,
+                            livePhase = nextPhase,
+                            currentModeLabel = if (prev.isLiveSessionActive) "Live: ${nextPhase.label}" else prev.currentModeLabel
+                        )
+                    }
+                },
+                onAudioError = { err ->
+                    soundEffects.play(LiveSfxSynthesizer.EffectType.ERROR_BOOP)
+                    _voiceState.update {
+                        it.copy(
+                            voiceError = err,
+                            livePhase = if (it.isLiveSessionActive) LiveSessionPhase.ERROR else it.livePhase,
+                            currentModeLabel = "Mic Error"
+                        )
+                    }
+                    appendLog("LIVE_AUDIO", false, err)
+                }
+            )
+
+            val toolExec = LiveToolExecutor(
+                perceiver = screenPerceiver,
+                actionPerformer = performer,
+                isAccessibilityConnected = { _isServiceConnected.value },
+                isOverlayVisible = { overlayManager?.isVisible?.value == true },
+                isTaskRunning = { loopController?.state?.value?.isRunning == true },
+                petStatsProvider = { petRepo.stats.value },
+                onStartAutonomousGoal = { goal -> startAutonomousTask(appCtx, goal) },
+                onStopAutonomousGoal = { stopAutonomousTask(appCtx, "Stopped by Gemini Live tool call.") },
+                requestManualConfirmation = { summary, reason ->
+                    val snap = screenPerceiver.latestSnapshot()
+                    controller.requestExternalConfirmation(
+                        actionSummary = summary,
+                        reason = reason,
+                        packageName = snap?.packageName,
+                        screenContext = snap?.packageName ?: "Live tool call",
+                        timeoutSeconds = repo.currentSettings().confirmationTimeoutSeconds
+                    )
+                },
+                onLogToolEvent = { success, msg ->
+                    appendLog("LIVE_TOOL", success, msg)
+                }
+            )
+
+            val liveClient = GeminiLiveClient(
+                apiKeyProvider = { repo.loadApiKey() },
+                settingsProvider = { repo.currentSettings() },
+                petStatsProvider = { petRepo.stats.value },
+                onConnectionStateChanged = { connState, message ->
+                    handleLiveConnectionChanged(connState, message)
+                },
+                onServerEvent = { event ->
+                    handleLiveServerEvent(appCtx, event)
+                }
+            )
+
             speechOutputManager = ttsManager
             speechInputManager = sttManager
             voiceRouterClient = router
+            liveAudioEngine = audioEngine
+            petSoundEffects = soundEffects
+            liveToolExecutor = toolExec
+            geminiLiveClient = liveClient
             perceiver = screenPerceiver
             actionPerformer = performer
             settingsRepository = repo
@@ -322,13 +458,18 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
         )
     }
 
-    // --- Phase 4 Voice & Conversation Controls ---
+    // --- Gemini Live & Voice Controls ---
 
     fun hasRecordAudioPermission(context: Context): Boolean {
         ensureInitialized(context)
-        return speechInputManager?.hasRecordAudioPermission() == true
+        return liveAudioEngine?.hasRecordAudioPermission() == true ||
+            speechInputManager?.hasRecordAudioPermission() == true
     }
 
+    /**
+     * Starts a persistent bidirectional Gemini Live voice conversation inside
+     * [AgentForegroundService] after verifying runtime permissions and API key.
+     */
     fun startVoiceListening(context: Context) {
         ensureInitialized(context)
         stopSpeaking()
@@ -336,33 +477,196 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
         _previewOverride.value = null
         _voiceState.update { it.copy(voiceError = null, partialTranscript = "") }
 
-        val stt = speechInputManager ?: return
-        if (!stt.hasRecordAudioPermission()) {
+        if (!hasRecordAudioPermission(context)) {
             val msg = "Can't hear you right now: Microphone permission is not granted."
-            _voiceState.update { it.copy(voiceError = msg, currentModeLabel = "Mic Blocked") }
-            appendLog("VOICE_IN", false, msg)
+            petSoundEffects?.play(LiveSfxSynthesizer.EffectType.ERROR_BOOP)
+            _voiceState.update {
+                it.copy(
+                    voiceError = msg,
+                    livePhase = LiveSessionPhase.ERROR,
+                    currentModeLabel = "Mic Blocked"
+                )
+            }
+            appendLog("LIVE_MIC", false, msg)
             return
         }
 
-        val lang = settingsRepository?.currentSettings()?.recognitionLanguage
-            ?: AgentSettings.DEFAULT_RECOGNITION_LANGUAGE
-        stt.startListening(lang)
+        val repo = settingsRepository
+        if (repo == null || !repo.currentSettings().hasApiKey) {
+            val msg = "Gemini API key is missing. Paste your key in Agent Settings first."
+            petSoundEffects?.play(LiveSfxSynthesizer.EffectType.ERROR_BOOP)
+            _voiceState.update {
+                it.copy(
+                    voiceError = msg,
+                    livePhase = LiveSessionPhase.ERROR,
+                    currentModeLabel = "API Key Missing"
+                )
+            }
+            appendLog("LIVE_WS", false, msg)
+            return
+        }
+
+        _voiceState.update {
+            it.copy(
+                livePhase = LiveSessionPhase.CONNECTING,
+                currentModeLabel = "Live: Connecting..."
+            )
+        }
+        AgentForegroundService.startLiveVoice(context.applicationContext)
+    }
+
+    fun toggleLiveMicMute() {
+        val engine = liveAudioEngine ?: return
+        val nextMuted = !engine.isMicMuted()
+        engine.setMicMuted(nextMuted)
+        if (nextMuted) {
+            geminiLiveClient?.sendAudioStreamEnd()
+        }
+        _voiceState.update {
+            it.copy(
+                isMicMuted = nextMuted,
+                micAudioLevel = if (nextMuted) 0f else it.micAudioLevel,
+                isListening = it.isLiveSessionActive && !nextMuted,
+                livePhase = when {
+                    !it.isLiveSessionActive -> LiveSessionPhase.OFFLINE
+                    nextMuted && !it.isSpeaking -> LiveSessionPhase.THINKING
+                    it.isSpeaking -> LiveSessionPhase.SPEAKING
+                    else -> LiveSessionPhase.LISTENING
+                },
+                currentModeLabel = when {
+                    !it.isLiveSessionActive -> it.currentModeLabel
+                    nextMuted -> "Live: Muted"
+                    else -> "Live: Listening"
+                }
+            )
+        }
+    }
+
+    fun stopLiveVoice(context: Context) {
+        ensureInitialized(context)
+        stopLiveVoiceInternal()
+        AgentForegroundService.stopLiveVoice(context.applicationContext)
+    }
+
+    internal fun startLiveVoiceInsideService() {
+        val client = geminiLiveClient ?: return
+        val engine = liveAudioEngine ?: return
+        if (client.isReady() && _voiceState.value.isLiveSessionActive) {
+            engine.startFullDuplex()
+            return
+        }
+
+        runtimeScope.launch {
+            petSoundEffects?.play(LiveSfxSynthesizer.EffectType.CONNECT)
+            when (val outcome = client.connect()) {
+                is LiveConnectOutcome.Ready -> {
+                    engine.setMicMuted(false)
+                    val captureStarted = engine.startFullDuplex()
+                    if (captureStarted) {
+                        petRepository?.recordUserInteraction()
+                        petSoundEffects?.play(LiveSfxSynthesizer.EffectType.LISTENING_START)
+                        _voiceState.update {
+                            it.copy(
+                                isLiveSessionActive = true,
+                                isListening = true,
+                                isMicMuted = false,
+                                livePhase = LiveSessionPhase.LISTENING,
+                                currentModeLabel = "Live: Listening",
+                                voiceError = null
+                            )
+                        }
+                        appendLog(
+                            "LIVE_WS",
+                            true,
+                            "Connected to Gemini Live (${settingsRepository?.currentSettings()?.liveModelName})."
+                        )
+                    } else {
+                        client.disconnect("Mic initialization failed")
+                    }
+                    AgentForegroundService.current()?.refreshNotificationForCurrentState()
+                }
+
+                is LiveConnectOutcome.Failed -> {
+                    petSoundEffects?.play(LiveSfxSynthesizer.EffectType.ERROR_BOOP)
+                    _voiceState.update {
+                        it.copy(
+                            isLiveSessionActive = false,
+                            isListening = false,
+                            livePhase = LiveSessionPhase.ERROR,
+                            currentModeLabel = "Live Failed",
+                            voiceError = outcome.message
+                        )
+                    }
+                    appendLog("LIVE_WS", false, outcome.message)
+                    AgentForegroundService.current()?.onLiveSessionFinished()
+                }
+            }
+        }
+    }
+
+    internal fun stopLiveVoiceInternal() {
+        activeLiveToolJob?.cancel()
+        activeLiveToolJob = null
+        activeInputTranscriptId = null
+        activeOutputTranscriptId = null
+        activeInputTranscriptBuffer.clear()
+        activeOutputTranscriptBuffer.clear()
+        cancelledToolCallIds.clear()
+
+        speechInputManager?.cancelListening()
+        speechOutputManager?.stop()
+        liveAudioEngine?.stopAll()
+        geminiLiveClient?.disconnect()
+
+        _voiceState.update {
+            it.copy(
+                isListening = false,
+                isSpeaking = false,
+                isLiveSessionActive = false,
+                isMicMuted = false,
+                livePhase = LiveSessionPhase.OFFLINE,
+                activeToolName = null,
+                micAudioLevel = 0f,
+                speechAudioLevel = 0f,
+                partialTranscript = "",
+                currentModeLabel = if (loopState.value.isRunning) "Task" else "Offline"
+            )
+        }
+        AgentForegroundService.current()?.onLiveSessionFinished()
     }
 
     fun cancelVoiceListening() {
+        val ctx = appContextRef.get()
+        if (ctx != null && _voiceState.value.isLiveSessionActive) {
+            stopLiveVoice(ctx)
+            return
+        }
         speechInputManager?.cancelListening()
         _voiceState.update {
             it.copy(
                 isListening = false,
                 partialTranscript = "",
-                currentModeLabel = if (loopState.value.isRunning) "Task" else "Idle"
+                currentModeLabel = if (loopState.value.isRunning) "Task" else "Offline"
             )
         }
     }
 
     fun stopSpeaking() {
         speechOutputManager?.stop()
-        _voiceState.update { it.copy(isSpeaking = false) }
+        if (_voiceState.value.isSpeaking) {
+            liveAudioEngine?.flushPlaybackForBargeIn()
+        }
+        _voiceState.update { state ->
+            state.copy(
+                isSpeaking = false,
+                speechAudioLevel = 0f,
+                livePhase = if (state.isLiveSessionActive && !state.isMicMuted) {
+                    LiveSessionPhase.LISTENING
+                } else {
+                    state.livePhase
+                }
+            )
+        }
     }
 
     fun cancelPendingSpokenTask() {
@@ -373,7 +677,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             _voiceState.update {
                 it.copy(
                     pendingSpokenTask = null,
-                    currentModeLabel = "Cancelled",
+                    currentModeLabel = if (it.isLiveSessionActive) "Live: Listening" else "Cancelled",
                     lastChatEmotion = AgentEmotion.IDLE
                 )
             }
@@ -383,12 +687,17 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
 
     fun clearConversationMemory() {
         conversationMemory.clear()
+        activeInputTranscriptId = null
+        activeOutputTranscriptId = null
+        activeInputTranscriptBuffer.clear()
+        activeOutputTranscriptBuffer.clear()
         _voiceState.update {
             it.copy(
                 transcriptHistory = emptyList(),
                 lastTranscript = "",
+                partialTranscript = "",
                 voiceError = null,
-                currentModeLabel = "Idle"
+                currentModeLabel = if (it.isLiveSessionActive) "Live: Listening" else "Offline"
             )
         }
         appendLog("CHAT", true, "Cleared in-memory conversation history.")
@@ -423,13 +732,311 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     }
 
     /**
-     * Handles a finalized spoken transcript (or text entered into chat/voice router).
+     * Sends typed chat/commands over the active Gemini Live WebSocket if connected,
+     * or falls back cleanly to the offline/REST router when Live voice is idle.
      */
     fun submitSpokenOrChatText(context: Context, rawText: String) {
         ensureInitialized(context)
         val clean = rawText.trim()
         if (clean.isEmpty()) return
+
+        val client = geminiLiveClient
+        if (_voiceState.value.isLiveSessionActive && client?.isReady() == true) {
+            appendTranscriptMessage(isUser = true, text = clean, modeLabel = "Live")
+            _voiceState.update { it.copy(lastTranscript = clean, voiceError = null) }
+            if (VoiceCommandMatcher.isStopOrCancelCommand(clean) && loopState.value.isRunning) {
+                stopAutonomousTask(context.applicationContext, "Stopped by command: \"$clean\".")
+            }
+            petSoundEffects?.play(LiveSfxSynthesizer.EffectType.SPEECH_END_CHIRP)
+            _voiceState.update {
+                it.copy(
+                    livePhase = LiveSessionPhase.THINKING,
+                    currentModeLabel = "Live: Thinking..."
+                )
+            }
+            if (!client.sendClientTextTurn(clean)) {
+                _voiceState.update { it.copy(voiceError = "Failed to send message over Live WebSocket.") }
+            }
+            return
+        }
+
         handleSpokenTranscript(context.applicationContext, clean)
+    }
+
+    private fun handleLiveConnectionChanged(state: LiveConnectionState, message: String?) {
+        runtimeScope.launch {
+            when (state) {
+                LiveConnectionState.CONNECTING -> {
+                    _voiceState.update {
+                        it.copy(
+                            livePhase = LiveSessionPhase.CONNECTING,
+                            currentModeLabel = "Live: Connecting..."
+                        )
+                    }
+                }
+
+                LiveConnectionState.READY -> {
+                    if (geminiLiveClient?.isSessionActive() == true) {
+                        liveAudioEngine?.startFullDuplex()
+                        _voiceState.update {
+                            it.copy(
+                                isLiveSessionActive = true,
+                                isListening = !it.isMicMuted,
+                                livePhase = LiveSessionPhase.LISTENING,
+                                currentModeLabel = "Live: Listening",
+                                voiceError = null
+                            )
+                        }
+                    }
+                }
+
+                LiveConnectionState.RECONNECTING -> {
+                    liveAudioEngine?.flushPlaybackForBargeIn()
+                    _voiceState.update {
+                        it.copy(
+                            isSpeaking = false,
+                            livePhase = LiveSessionPhase.RECONNECTING,
+                            currentModeLabel = "Live: Reconnecting...",
+                            voiceError = message
+                        )
+                    }
+                    if (!message.isNullOrBlank()) {
+                        appendLog("LIVE_WS", false, message)
+                    }
+                }
+
+                LiveConnectionState.ERROR -> {
+                    liveAudioEngine?.stopAll()
+                    petSoundEffects?.play(LiveSfxSynthesizer.EffectType.ERROR_BOOP)
+                    _voiceState.update {
+                        it.copy(
+                            isLiveSessionActive = false,
+                            isListening = false,
+                            isSpeaking = false,
+                            activeToolName = null,
+                            livePhase = LiveSessionPhase.ERROR,
+                            currentModeLabel = "Live Error",
+                            voiceError = message ?: "Live WebSocket disconnected."
+                        )
+                    }
+                    if (!message.isNullOrBlank()) {
+                        appendLog("LIVE_WS", false, message)
+                    }
+                    AgentForegroundService.current()?.onLiveSessionFinished()
+                }
+
+                LiveConnectionState.OFFLINE -> {
+                    liveAudioEngine?.stopAll()
+                    _voiceState.update {
+                        it.copy(
+                            isLiveSessionActive = false,
+                            isListening = false,
+                            isSpeaking = false,
+                            activeToolName = null,
+                            livePhase = LiveSessionPhase.OFFLINE,
+                            currentModeLabel = if (loopState.value.isRunning) "Task" else "Offline",
+                            voiceError = message ?: it.voiceError
+                        )
+                    }
+                    AgentForegroundService.current()?.onLiveSessionFinished()
+                }
+            }
+        }
+    }
+
+    private fun handleLiveServerEvent(appCtx: Context, event: LiveServerEvent) {
+        when (event) {
+            is LiveServerEvent.ModelAudioChunk -> {
+                if (settingsRepository?.currentSettings()?.voiceOutputEnabled != false) {
+                    liveAudioEngine?.enqueueOutputAudioBase64(event.base64Pcm)
+                }
+            }
+
+            LiveServerEvent.Interrupted -> {
+                // Instant barge-in: flush output buffer immediately on audio thread/queue,
+                // then synchronize UI/transcript state on Main.
+                liveAudioEngine?.flushPlaybackForBargeIn()
+                petSoundEffects?.play(LiveSfxSynthesizer.EffectType.BARGE_IN)
+                runtimeScope.launch {
+                    activeOutputTranscriptId = null
+                    activeOutputTranscriptBuffer.clear()
+                    _voiceState.update { state ->
+                        state.copy(
+                            isSpeaking = false,
+                            speechAudioLevel = 0f,
+                            livePhase = if (state.isLiveSessionActive && !state.isMicMuted) {
+                                LiveSessionPhase.LISTENING
+                            } else {
+                                LiveSessionPhase.OFFLINE
+                            },
+                            currentModeLabel = "Live: Listening (Interrupted)"
+                        )
+                    }
+                    appendLog("LIVE_BARGE_IN", true, "User interrupted model speech; playback flushed.")
+                }
+            }
+
+            is LiveServerEvent.InputTranscription -> {
+                runtimeScope.launch {
+                    activeInputTranscriptBuffer.append(event.text)
+                    val combined = activeInputTranscriptBuffer.toString().trim()
+                    if (combined.isNotEmpty()) {
+                        activeInputTranscriptId = upsertStreamingTranscriptMessage(
+                            existingId = activeInputTranscriptId,
+                            isUser = true,
+                            text = combined,
+                            modeLabel = "Live"
+                        )
+                        _voiceState.update { it.copy(lastTranscript = combined) }
+
+                        if (loopState.value.isRunning &&
+                            VoiceCommandMatcher.isStopOrCancelCommand(combined)
+                        ) {
+                            stopAutonomousTask(appCtx, "Stopped by live voice command: \"$combined\".")
+                        }
+                    }
+                }
+            }
+
+            is LiveServerEvent.OutputTranscription -> {
+                runtimeScope.launch {
+                    if (activeOutputTranscriptId == null) {
+                        activeInputTranscriptId = null
+                        activeInputTranscriptBuffer.clear()
+                    }
+                    activeOutputTranscriptBuffer.append(event.text)
+                    val combined = activeOutputTranscriptBuffer.toString().trim()
+                    if (combined.isNotEmpty()) {
+                        activeOutputTranscriptId = upsertStreamingTranscriptMessage(
+                            existingId = activeOutputTranscriptId,
+                            isUser = false,
+                            text = combined,
+                            modeLabel = "Live"
+                        )
+                    }
+                }
+            }
+
+            LiveServerEvent.TurnComplete -> {
+                liveAudioEngine?.markModelTurnComplete()
+                runtimeScope.launch {
+                    activeInputTranscriptId = null
+                    activeOutputTranscriptId = null
+                    activeInputTranscriptBuffer.clear()
+                    activeOutputTranscriptBuffer.clear()
+                    _voiceState.update { state ->
+                        if (!state.isLiveSessionActive) state
+                        else state.copy(
+                            livePhase = if (state.isSpeaking) {
+                                LiveSessionPhase.SPEAKING
+                            } else if (state.isMicMuted) {
+                                LiveSessionPhase.THINKING
+                            } else {
+                                LiveSessionPhase.LISTENING
+                            },
+                            currentModeLabel = if (state.isSpeaking) "Live: Speaking" else "Live: Listening"
+                        )
+                    }
+                }
+            }
+
+            is LiveServerEvent.ToolCallRequested -> {
+                executeLiveToolCallsAsync(event.calls)
+            }
+
+            is LiveServerEvent.ToolCallCancelled -> {
+                synchronized(cancelledToolCallIds) {
+                    cancelledToolCallIds.addAll(event.ids)
+                }
+                appendLog("LIVE_TOOL", false, "Cancelled tool calls: ${event.ids.joinToString()}")
+            }
+
+            is LiveServerEvent.GoAway -> {
+                appendLog("LIVE_WS", true, "Server requested session refresh (timeLeft=${event.timeLeft ?: "now"}). Reconnecting...")
+            }
+
+            LiveServerEvent.SetupComplete,
+            is LiveServerEvent.ServerError,
+            is LiveServerEvent.ParseError -> Unit
+        }
+    }
+
+    private fun executeLiveToolCallsAsync(calls: List<LiveFunctionCall>) {
+        val executor = liveToolExecutor ?: return
+        val client = geminiLiveClient ?: return
+        val firstToolName = calls.firstOrNull()?.name
+
+        petSoundEffects?.play(LiveSfxSynthesizer.EffectType.TASK_START)
+        _voiceState.update {
+            it.copy(
+                livePhase = LiveSessionPhase.EXECUTING_TOOL,
+                activeToolName = firstToolName,
+                currentModeLabel = "Live Tool: $firstToolName"
+            )
+        }
+        AgentForegroundService.current()?.refreshNotificationForCurrentState()
+
+        activeLiveToolJob = runtimeScope.launch(Dispatchers.Default) {
+            val responses = mutableListOf<LiveToolResponseItem>()
+            for (call in calls) {
+                val cancelled = synchronized(cancelledToolCallIds) {
+                    cancelledToolCallIds.remove(call.id)
+                }
+                if (cancelled) continue
+                responses.add(executor.execute(call))
+            }
+            if (responses.isNotEmpty() && client.isReady()) {
+                client.sendToolResponses(responses)
+            }
+            _voiceState.update { state ->
+                val nextPhase = when {
+                    !state.isLiveSessionActive -> LiveSessionPhase.OFFLINE
+                    state.isSpeaking -> LiveSessionPhase.SPEAKING
+                    else -> LiveSessionPhase.THINKING
+                }
+                state.copy(
+                    activeToolName = null,
+                    livePhase = nextPhase,
+                    currentModeLabel = if (state.isLiveSessionActive) "Live: ${nextPhase.label}" else state.currentModeLabel
+                )
+            }
+            AgentForegroundService.current()?.refreshNotificationForCurrentState()
+        }
+    }
+
+    private fun upsertStreamingTranscriptMessage(
+        existingId: Long?,
+        isUser: Boolean,
+        text: String,
+        modeLabel: String?
+    ): Long {
+        if (existingId != null) {
+            var updated = false
+            _voiceState.update { state ->
+                val list = state.transcriptHistory.map { item ->
+                    if (item.id == existingId) {
+                        updated = true
+                        item.copy(text = text)
+                    } else {
+                        item
+                    }
+                }
+                state.copy(transcriptHistory = list)
+            }
+            if (updated) return existingId
+        }
+        val msg = ChatMessage(
+            id = chatIdCounter.incrementAndGet(),
+            isUser = isUser,
+            text = text,
+            modeLabel = modeLabel
+        )
+        _voiceState.update { state ->
+            state.copy(
+                transcriptHistory = (state.transcriptHistory + msg).takeLast(MAX_UI_TRANSCRIPT_MESSAGES)
+            )
+        }
+        return msg.id
     }
 
     private fun handleSpokenTranscript(appCtx: Context, transcript: String) {
@@ -691,6 +1298,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
         if (current?.isRunning == true) {
             loopController?.stop("Foreground service destroyed.")
         }
+        stopLiveVoiceInternal()
         speechInputManager?.destroy()
         speechOutputManager?.shutdown()
     }
@@ -718,7 +1326,10 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
         speechSpeed: Float,
         recognitionLanguage: String,
         spokenTaskUpdates: Boolean,
-        conversationMemoryEnabled: Boolean
+        conversationMemoryEnabled: Boolean,
+        liveModelName: String = settings.value.liveModelName,
+        liveVoiceName: String = settings.value.liveVoiceName,
+        liveAutoReconnect: Boolean = settings.value.liveAutoReconnect
     ) {
         settingsRepository?.updateSettings(
             modelName = modelName,
@@ -729,7 +1340,10 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             speechSpeed = speechSpeed,
             recognitionLanguage = recognitionLanguage,
             spokenTaskUpdates = spokenTaskUpdates,
-            conversationMemoryEnabled = conversationMemoryEnabled
+            conversationMemoryEnabled = conversationMemoryEnabled,
+            liveModelName = liveModelName,
+            liveVoiceName = liveVoiceName,
+            liveAutoReconnect = liveAutoReconnect
         )
     }
 

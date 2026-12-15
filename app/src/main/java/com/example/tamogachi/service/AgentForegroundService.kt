@@ -44,12 +44,13 @@ class AgentForegroundService : Service() {
             ACTION_SHOW_OVERLAY -> {
                 promoteToForeground(
                     title = "PetAgent is watching",
-                    detail = "Standby mode — tap character to give a goal.",
+                    detail = "Standby mode — tap character to talk or run a goal.",
                     isTaskRunning = AgentRuntime.loopState.value.isRunning,
-                    isOverlayShown = true
+                    isOverlayShown = true,
+                    isLiveVoiceActive = AgentRuntime.voiceState.value.isLiveSessionActive
                 )
                 val shown = AgentRuntime.showOverlayInternal()
-                if (!shown && !AgentRuntime.loopState.value.isRunning) {
+                if (!shown && !AgentRuntime.loopState.value.isRunning && !AgentRuntime.voiceState.value.isLiveSessionActive) {
                     stopForegroundAndSelf()
                 } else {
                     refreshNotificationForCurrentState()
@@ -59,7 +60,29 @@ class AgentForegroundService : Service() {
 
             ACTION_HIDE_OVERLAY -> {
                 AgentRuntime.hideOverlayInternal()
-                if (!AgentRuntime.loopState.value.isRunning) {
+                if (!AgentRuntime.loopState.value.isRunning && !AgentRuntime.voiceState.value.isLiveSessionActive) {
+                    stopForegroundAndSelf()
+                } else {
+                    refreshNotificationForCurrentState()
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_START_LIVE_VOICE -> {
+                promoteToForeground(
+                    title = "PetAgent Live Voice",
+                    detail = "Connecting Gemini Live voice companion...",
+                    isTaskRunning = AgentRuntime.loopState.value.isRunning,
+                    isOverlayShown = AgentRuntime.isOverlayVisible.value,
+                    isLiveVoiceActive = true
+                )
+                AgentRuntime.startLiveVoiceInsideService()
+                return START_NOT_STICKY
+            }
+
+            ACTION_STOP_LIVE_VOICE -> {
+                AgentRuntime.stopLiveVoiceInternal()
+                if (!AgentRuntime.loopState.value.isRunning && !AgentRuntime.isOverlayVisible.value) {
                     stopForegroundAndSelf()
                 } else {
                     refreshNotificationForCurrentState()
@@ -70,7 +93,7 @@ class AgentForegroundService : Service() {
             ACTION_STOP -> {
                 PetLogger.d("AgentForegroundService received ACTION_STOP")
                 AgentRuntime.onForegroundStopRequested("Stopped from notification.")
-                if (AgentRuntime.isOverlayVisible.value) {
+                if (AgentRuntime.isOverlayVisible.value || AgentRuntime.voiceState.value.isLiveSessionActive) {
                     refreshNotificationForCurrentState()
                 } else {
                     stopForegroundAndSelf()
@@ -81,7 +104,7 @@ class AgentForegroundService : Service() {
             ACTION_START -> {
                 val goal = intent.getStringExtra(EXTRA_GOAL).orEmpty().trim()
                 if (goal.isEmpty()) {
-                    if (!AgentRuntime.isOverlayVisible.value) {
+                    if (!AgentRuntime.isOverlayVisible.value && !AgentRuntime.voiceState.value.isLiveSessionActive) {
                         stopForegroundAndSelf()
                     }
                     return START_NOT_STICKY
@@ -90,14 +113,18 @@ class AgentForegroundService : Service() {
                     title = "PetAgent running",
                     detail = "Goal: $goal",
                     isTaskRunning = true,
-                    isOverlayShown = AgentRuntime.isOverlayVisible.value
+                    isOverlayShown = AgentRuntime.isOverlayVisible.value,
+                    isLiveVoiceActive = AgentRuntime.voiceState.value.isLiveSessionActive
                 )
                 AgentRuntime.runGoalInsideService(goal)
                 return START_NOT_STICKY
             }
 
             else -> {
-                if (!AgentRuntime.isOverlayVisible.value && !AgentRuntime.loopState.value.isRunning) {
+                if (!AgentRuntime.isOverlayVisible.value &&
+                    !AgentRuntime.loopState.value.isRunning &&
+                    !AgentRuntime.voiceState.value.isLiveSessionActive
+                ) {
                     stopForegroundAndSelf()
                 }
                 return START_NOT_STICKY
@@ -108,6 +135,7 @@ class AgentForegroundService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         PetLogger.w("AgentForegroundService hit system timeout; stopping safely.")
         AgentRuntime.onForegroundStopRequested("Stopped due to system service timeout.")
+        AgentRuntime.stopLiveVoiceInternal()
         AgentRuntime.hideOverlayInternal()
         stopForegroundAndSelf()
     }
@@ -116,6 +144,7 @@ class AgentForegroundService : Service() {
         if (activeInstance.get() === this) {
             activeInstance.set(null)
         }
+        AgentRuntime.stopLiveVoiceInternal()
         AgentRuntime.hideOverlayInternal()
         AgentRuntime.onForegroundServiceDestroyed()
         super.onDestroy()
@@ -128,7 +157,8 @@ class AgentForegroundService : Service() {
             title = title,
             detail = detail,
             isTaskRunning = AgentRuntime.loopState.value.isRunning,
-            isOverlayShown = AgentRuntime.isOverlayVisible.value
+            isOverlayShown = AgentRuntime.isOverlayVisible.value,
+            isLiveVoiceActive = AgentRuntime.voiceState.value.isLiveSessionActive
         )
         runCatching { notificationManager.notify(NOTIFICATION_ID, notification) }
     }
@@ -136,21 +166,34 @@ class AgentForegroundService : Service() {
     fun refreshNotificationForCurrentState() {
         val running = AgentRuntime.loopState.value.isRunning
         val overlayShown = AgentRuntime.isOverlayVisible.value
-        if (!running && !overlayShown) {
+        val liveActive = AgentRuntime.voiceState.value.isLiveSessionActive
+        if (!running && !overlayShown && !liveActive) {
             stopForegroundAndSelf()
             return
         }
-        val title = if (running) "PetAgent running" else "PetAgent is watching"
-        val detail = if (running) {
-            AgentRuntime.loopState.value.statusMessage
-        } else {
-            "Standby mode — tap character to give a goal."
+        val title = when {
+            running -> "PetAgent running"
+            liveActive -> "PetAgent Live (${AgentRuntime.voiceState.value.livePhase.label})"
+            else -> "PetAgent is watching"
+        }
+        val detail = when {
+            running -> AgentRuntime.loopState.value.statusMessage
+            liveActive -> "Gemini Live voice session active."
+            else -> "Standby mode — tap character to talk or give a goal."
         }
         updateNotification(title, detail)
     }
 
     fun onTaskLoopFinished() {
-        if (AgentRuntime.isOverlayVisible.value) {
+        if (AgentRuntime.isOverlayVisible.value || AgentRuntime.voiceState.value.isLiveSessionActive) {
+            refreshNotificationForCurrentState()
+        } else {
+            stopForegroundAndSelf()
+        }
+    }
+
+    fun onLiveSessionFinished() {
+        if (AgentRuntime.isOverlayVisible.value || AgentRuntime.loopState.value.isRunning) {
             refreshNotificationForCurrentState()
         } else {
             stopForegroundAndSelf()
@@ -178,9 +221,10 @@ class AgentForegroundService : Service() {
         title: String,
         detail: String,
         isTaskRunning: Boolean,
-        isOverlayShown: Boolean
+        isOverlayShown: Boolean,
+        isLiveVoiceActive: Boolean
     ) {
-        val notification = buildNotification(title, detail, isTaskRunning, isOverlayShown)
+        val notification = buildNotification(title, detail, isTaskRunning, isOverlayShown, isLiveVoiceActive)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val hasMic = ContextCompat.checkSelfPermission(
                 this,
@@ -223,7 +267,8 @@ class AgentForegroundService : Service() {
         title: String,
         detail: String,
         isTaskRunning: Boolean,
-        isOverlayShown: Boolean
+        isOverlayShown: Boolean,
+        isLiveVoiceActive: Boolean
     ): Notification {
         val openAppIntent = PendingIntent.getActivity(
             this,
@@ -255,6 +300,18 @@ class AgentForegroundService : Service() {
             builder.addAction(Notification.Action.Builder(null, "STOP", stopIntent).build())
         }
 
+        if (isLiveVoiceActive) {
+            val endLiveIntent = PendingIntent.getService(
+                this,
+                REQ_STOP_LIVE,
+                Intent(this, AgentForegroundService::class.java).apply {
+                    action = ACTION_STOP_LIVE_VOICE
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(Notification.Action.Builder(null, "End Live", endLiveIntent).build())
+        }
+
         if (isOverlayShown) {
             val hideIntent = PendingIntent.getService(
                 this,
@@ -278,7 +335,7 @@ class AgentForegroundService : Service() {
             "PetAgent Runner & Face",
             NotificationManager.IMPORTANCE_DEFAULT
         ).apply {
-            description = "Keeps the floating PetAgent face active and shows STOP / Hide Pet controls."
+            description = "Keeps the floating PetAgent face active and shows STOP / Live Voice / Hide Pet controls."
             setShowBadge(false)
         }
         notificationManager.createNotificationChannel(channel)
@@ -290,11 +347,14 @@ class AgentForegroundService : Service() {
         private const val REQ_OPEN_APP = 100
         private const val REQ_STOP = 101
         private const val REQ_HIDE_OVERLAY = 102
+        private const val REQ_STOP_LIVE = 103
 
         const val ACTION_START = "com.example.tamogachi.action.START_AGENT"
         const val ACTION_STOP = "com.example.tamogachi.action.STOP_AGENT"
         const val ACTION_SHOW_OVERLAY = "com.example.tamogachi.action.SHOW_OVERLAY"
         const val ACTION_HIDE_OVERLAY = "com.example.tamogachi.action.HIDE_OVERLAY"
+        const val ACTION_START_LIVE_VOICE = "com.example.tamogachi.action.START_LIVE_VOICE"
+        const val ACTION_STOP_LIVE_VOICE = "com.example.tamogachi.action.STOP_LIVE_VOICE"
         const val EXTRA_GOAL = "extra_goal"
 
         private val activeInstance = AtomicReference<AgentForegroundService?>(null)
@@ -307,6 +367,23 @@ class AgentForegroundService : Service() {
                 putExtra(EXTRA_GOAL, goal)
             }
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun startLiveVoice(context: Context) {
+            val intent = Intent(context, AgentForegroundService::class.java).apply {
+                action = ACTION_START_LIVE_VOICE
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stopLiveVoice(context: Context) {
+            val currentService = activeInstance.get()
+            if (currentService != null) {
+                val intent = Intent(context, AgentForegroundService::class.java).apply {
+                    action = ACTION_STOP_LIVE_VOICE
+                }
+                currentService.onStartCommand(intent, 0, 0)
+            }
         }
 
         fun showOverlay(context: Context) {

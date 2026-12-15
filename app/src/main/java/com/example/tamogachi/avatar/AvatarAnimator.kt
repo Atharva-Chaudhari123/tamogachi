@@ -27,14 +27,15 @@ import kotlin.time.Duration.Companion.milliseconds
 /**
  * Produces smooth, battery-friendly [AvatarRenderParams] for [expression] and [petStats].
  *
- * When [expression] is [AvatarExpression.TALKING], [speechWordPulse] modulates the mouth
- * in sync with `UtteranceProgressListener.onRangeStart` callbacks.
+ * When [expression] is [AvatarExpression.TALKING], [speechAudioLevel] (from live 24 kHz PCM)
+ * and [speechWordPulse] modulate mouth openness smoothly in real time.
  */
 @Composable
 fun rememberAvatarRenderParams(
     expression: AvatarExpression,
     petStats: PetStats,
-    speechWordPulse: Int = 0
+    speechWordPulse: Int = 0,
+    speechAudioLevel: Float = 0f
 ): AvatarRenderParams {
     val transition = rememberInfiniteTransition(label = "avatar_cycle")
 
@@ -136,12 +137,17 @@ fun rememberAvatarRenderParams(
     val targetLeftScale = if (expression == AvatarExpression.CONFUSED) 1.18f else 1f
     val targetRightScale = if (expression == AvatarExpression.CONFUSED) 0.78f else 1f
 
-    // When talking, combine TTS word-range pulses with subtle continuous mouth motion
+    // When talking, synchronize mouth openness directly to 24 kHz PCM audio RMS when available,
+    // blended with speechWordPulse / fastCycle motion for expressive animation.
     val targetMouthOpen = when (expression) {
         AvatarExpression.TALKING -> {
-            val pulseBoost = if (speechWordPulse % 2 == 0) 0.85f else 0.38f
-            val basePulse = 0.28f + 0.58f * fastCycle
-            (basePulse * 0.55f + pulseBoost * 0.45f).coerceIn(0.22f, 0.98f)
+            if (speechAudioLevel > 0.005f) {
+                (0.18f + speechAudioLevel * 3.2f).coerceIn(0.20f, 0.98f)
+            } else {
+                val pulseBoost = if (speechWordPulse % 2 == 0) 0.85f else 0.38f
+                val basePulse = 0.28f + 0.58f * fastCycle
+                (basePulse * 0.55f + pulseBoost * 0.45f).coerceIn(0.22f, 0.98f)
+            }
         }
         AvatarExpression.HAPPY -> 0.45f
         AvatarExpression.ATTENTION -> 0.35f + 0.35f * fastCycle

@@ -143,7 +143,11 @@ class FloatingOverlayManager(
                     previewOverride = overrideExpr,
                     isSpeaking = voice.isSpeaking,
                     isListening = voice.isListening,
-                    isRouting = voice.isRouting,
+                    isRouting = voice.isRouting ||
+                        voice.livePhase == com.example.tamogachi.agent.voice.LiveSessionPhase.CONNECTING ||
+                        voice.livePhase == com.example.tamogachi.agent.voice.LiveSessionPhase.THINKING ||
+                        voice.livePhase == com.example.tamogachi.agent.voice.LiveSessionPhase.RECONNECTING,
+                    isExecutingLiveTool = voice.activeToolName != null,
                     hasVoiceError = !voice.voiceError.isNullOrBlank(),
                     chatEmotion = voice.lastChatEmotion
                 )

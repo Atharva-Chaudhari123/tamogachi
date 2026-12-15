@@ -63,6 +63,11 @@ fun AgentSettingsScreen(
 
     var apiKeyInput by remember { mutableStateOf("") }
     var modelNameInput by remember(settings.modelName) { mutableStateOf(settings.modelName) }
+    var liveModelNameInput by remember(settings.liveModelName) { mutableStateOf(settings.liveModelName) }
+    var liveVoiceName by remember(settings.liveVoiceName) { mutableStateOf(settings.liveVoiceName) }
+    var liveAutoReconnect by remember(settings.liveAutoReconnect) {
+        mutableStateOf(settings.liveAutoReconnect)
+    }
     var maxStepsInput by remember(settings.maxSteps) { mutableStateOf(settings.maxSteps.toString()) }
     var confirmTimeoutInput by remember(settings.confirmationTimeoutSeconds) {
         mutableStateOf(settings.confirmationTimeoutSeconds.toString())
@@ -306,10 +311,59 @@ fun AgentSettingsScreen(
                     HorizontalDivider()
 
                     Text(
-                        text = "Voice & Conversation",
+                        text = "Gemini Live Voice & Conversation",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
+
+                    OutlinedTextField(
+                        value = liveModelNameInput,
+                        onValueChange = { liveModelNameInput = it },
+                        label = { Text("Gemini Live Model (BidiGenerateContent)") },
+                        placeholder = { Text(AgentSettings.DEFAULT_LIVE_MODEL_NAME) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Expressive Preset Voice (speechConfig)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AgentSettings.SUPPORTED_LIVE_VOICES.forEach { voice ->
+                                FilterChip(
+                                    selected = liveVoiceName == voice,
+                                    onClick = { liveVoiceName = voice },
+                                    label = { Text(voice) }
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Auto-reconnect Live WebSocket",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "Recovers automatically on transient network drops or server refresh.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = liveAutoReconnect,
+                            onCheckedChange = { liveAutoReconnect = it }
+                        )
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -443,10 +497,13 @@ fun AgentSettingsScreen(
                                 speechSpeed = speechSpeed,
                                 recognitionLanguage = recognitionLanguage,
                                 spokenTaskUpdates = spokenTaskUpdates,
-                                conversationMemoryEnabled = conversationMemoryEnabled
+                                conversationMemoryEnabled = conversationMemoryEnabled,
+                                liveModelName = liveModelNameInput,
+                                liveVoiceName = liveVoiceName,
+                                liveAutoReconnect = liveAutoReconnect
                             )
-                            statusBanner = "Settings saved (model=${modelNameInput.trim()}, " +
-                                "lang=$recognitionLanguage, voice=$voiceOutputEnabled)."
+                            statusBanner = "Settings saved (live=${liveModelNameInput.trim()}, " +
+                                "voice=$liveVoiceName, loop=${modelNameInput.trim()})."
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {

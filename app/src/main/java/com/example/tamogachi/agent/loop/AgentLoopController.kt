@@ -192,6 +192,58 @@ class AgentLoopController(
         activeConfirmation?.complete(approved)
     }
 
+    /**
+     * Pauses a live tool call for explicit manual user approval on the overlay/console UI.
+     */
+    suspend fun requestExternalConfirmation(
+        actionSummary: String,
+        reason: String,
+        packageName: String?,
+        screenContext: String,
+        timeoutSeconds: Int
+    ): Boolean {
+        val pending = PendingConfirmation(
+            stepNumber = 0,
+            actionSummary = actionSummary,
+            reason = reason,
+            packageName = packageName,
+            screenContext = screenContext,
+            agentMessage = reason
+        )
+        val deferred = CompletableDeferred<Boolean>()
+        activeConfirmation?.cancel()
+        activeConfirmation = deferred
+
+        _state.update {
+            it.copy(
+                phase = AgentLoopPhase.WAITING_CONFIRMATION,
+                emotion = AgentEmotion.CONFUSED,
+                statusMessage = "Waiting for approval: $actionSummary",
+                pendingConfirmation = pending
+            )
+        }
+        onNotificationUpdate("Approval needed", reason)
+        if (!isOverlayVisibleProvider()) {
+            onRequestForegroundForConfirmation()
+        }
+
+        val result = withTimeoutOrNull(timeoutSeconds.coerceIn(10, 300).seconds) {
+            deferred.await()
+        } ?: false
+        activeConfirmation = null
+
+        _state.update { current ->
+            current.copy(
+                phase = if (current.isRunning) current.phase else AgentLoopPhase.IDLE,
+                emotion = AgentEmotion.IDLE,
+                statusMessage = if (result) "Approved: $actionSummary" else "Denied: $actionSummary",
+                pendingConfirmation = null
+            )
+        }
+        onRunFinished()
+        return result
+    }
+
     private suspend fun executeLoop(
         runId: String,
         goal: String,

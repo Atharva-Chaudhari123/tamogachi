@@ -63,6 +63,7 @@ object AvatarStateMapper {
         isSpeaking: Boolean = false,
         isListening: Boolean = false,
         isRouting: Boolean = false,
+        isExecutingLiveTool: Boolean = false,
         hasVoiceError: Boolean = false,
         chatEmotion: AgentEmotion? = null
     ): AvatarExpression {
@@ -73,6 +74,7 @@ object AvatarStateMapper {
         }
 
         if (isSpeaking) return AvatarExpression.TALKING
+        if (isExecutingLiveTool) return AvatarExpression.WORKING
         if (isListening) return AvatarExpression.LISTENING
         if (isRouting) return AvatarExpression.THINKING
         if (hasVoiceError && !loopState.isRunning) return AvatarExpression.CONFUSED
