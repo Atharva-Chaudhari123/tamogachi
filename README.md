@@ -34,19 +34,22 @@ This repository includes **Phase 1 (Perception & Action)**, **Phase 2 (The Brain
   - Tap while idle -> expand mini-panel to talk live, enter a goal, or tap **Start**; tap while running -> expand live status + big **STOP** button (and flush/interrupt live speech immediately); long-press -> **Open Main App** / **Hide Pet**; auto-expands with **Approve / Deny** on confirmation.
   - `PetRepository` tracks local `mood` (0–100) and `energy` (0–100), influencing the idle expression and Gemini Live personality.
 
-### Phase 4: Gemini Live Streaming Voice & Tool Execution (`agent/voice/`)
+### Phase 4: Gemini Live Streaming Voice, Vision & Tool Execution (`agent/voice/`)
 - **Bidirectional WebSocket (`GeminiLiveClient`, `GeminiLiveProtocol`)**:
   - Connects via OkHttp (`com.squareup.okhttp3:okhttp:5.5.1`) to `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` with `x-goog-api-key`.
-  - Sends `setup` (`models/gemini-4-live`, `AUDIO` response modality, configurable `speechConfig` preset voice, `inputAudioTranscription`, `outputAudioTranscription`, cheerful Tamagotchi `systemInstruction`, and device tool declarations) and waits for `setupComplete` before streaming audio.
-  - Supports clean disconnect, 3-minute inactivity timeout, `goAway` handling, and exponential-backoff auto-reconnect.
+  - Sends `setup` (`models/gemini-4-live`, `AUDIO` response modality, `contextWindowCompression.slidingWindow`, configurable `speechConfig` preset voice, `inputAudioTranscription`, `outputAudioTranscription`, cheerful Tamagotchi `systemInstruction`, and declared device tools) and waits for `setupComplete` before streaming.
+  - Handles clean disconnects, `audioStreamEnd` turn flushes, 3-minute inactivity timeouts, `goAway` notices, and automatic exponential-backoff reconnects.
 - **Full-Duplex 16 kHz / 24 kHz PCM Audio (`LiveAudioEngine`)**:
   - Captures microphone audio continuously as raw 16-bit, 16 kHz mono little-endian PCM using `VOICE_COMMUNICATION` + `AcousticEchoCanceler` + `NoiseSuppressor` (when available) and `AudioManager.MODE_IN_COMMUNICATION`.
-  - Plays incoming 24 kHz mono PCM chunks from `serverContent.modelTurn` immediately over a low-latency streaming `AudioTrack`, syncing the pet's mouth with live RMS amplitude.
-  - **Instant Barge-In**: On `serverContent.interrupted` (or manual interrupt/blob tap), immediately flushes queued playback buffers and transitions back to `listening`.
-- **Tactile Sound Effects (`PetSoundEffects`, `LiveSfxSynthesizer`)**:
-  - Synthesizes low-latency 24 kHz PCM chimes/chirps with subtle pitch randomization (`±5%`) for connect, listening start, user speech end, task tool start, barge-in, and errors.
-- **Real-Time Tool Calling (`LiveToolDeclarations`, `LiveToolExecutor`)**:
-  - Registers PetAgent's actions and task runner (`run_phone_task`, `stop_phone_task`, `get_screen_state`, `open_app`, `click_element`, `tap_screen`, `swipe_screen`, `type_text`, `scroll_screen`, `press_back/home/recents`, `get_pet_status`) and executes incoming `toolCall` requests asynchronously, returning matched `toolResponse` payloads while enforcing `SensitiveActionPolicy` manual Approve gates.
+  - Plays incoming 24 kHz mono PCM chunks from `serverContent.modelTurn` immediately over a low-latency streaming `AudioTrack`, syncing mouth animation to live RMS amplitude.
+  - **Instant Barge-In**: On `serverContent.interrupted` (or manual interrupt / tapping the character), immediately flushes queued playback buffers and returns to `listening`.
+- **Real-Time Live Screen Sharing (`LiveScreenCapturer`)**:
+  - Uses Android `MediaProjection` + `VirtualDisplay` + `ImageReader` inside `AgentForegroundService` (`mediaProjection` type promoted before obtaining the projection, with `MediaProjection.Callback.onStop()` teardown if stopped from the status bar).
+  - Streams downscaled compressed JPEG frames (`realtimeInput.video`) at up to ~1 FPS only when the screen changes, skipping unchanged duplicate frames, hiding the floating overlay during capture so it never obscures the view, and automatically pausing on `FLAG_SECURE`, focused password fields, and banking/payment apps.
+- **Hybrid Fast UI Control & Tactile SFX (`PetAccessibilityService`, `AccessibilityActionPerformer`, `LiveToolExecutor`, `PetSoundEffects`)**:
+  - Reactive Accessibility window/content events trigger immediate screen frames and replace fixed polling settle delays with fast event-driven debouncing (`awaitUiSettled`).
+  - Exposes `open_settings_panel` (direct Wi-Fi, Internet, Bluetooth, Volume, Display, Battery, Apps panels) and friendly app-name resolution in `open_app`, returning fresh compact screen state after actions cleanly.
+  - Synthesizes low-latency 24 kHz PCM chimes/chirps with `±5%` pitch randomization on connect, listening start, user speech end, live tool start, barge-in, and errors.
 
 ---
 

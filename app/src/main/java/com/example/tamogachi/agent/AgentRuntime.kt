@@ -5,8 +5,13 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.os.Build
 import android.provider.Settings
+import android.view.Display
+import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
+import android.view.accessibility.AccessibilityNodeInfo
 import com.example.tamogachi.MainActivity
 import com.example.tamogachi.agent.action.AccessibilityActionPerformer
 import com.example.tamogachi.agent.action.ActionPerformer
@@ -25,9 +30,11 @@ import com.example.tamogachi.agent.model.PerceptionStatus
 import com.example.tamogachi.agent.model.ScreenSnapshot
 import com.example.tamogachi.agent.perception.AccessibilityScreenPerceiver
 import com.example.tamogachi.agent.perception.ScreenPerceiver
+import com.example.tamogachi.agent.perception.ScreenTreeBuilder
 import com.example.tamogachi.agent.pet.PetRepository
 import com.example.tamogachi.agent.pet.PetStats
 import com.example.tamogachi.agent.util.PetLogger
+import com.example.tamogachi.agent.voice.AccessibilityCaptureOutcome
 import com.example.tamogachi.agent.voice.ChatMessage
 import com.example.tamogachi.agent.voice.ConversationMemory
 import com.example.tamogachi.agent.voice.GeminiLiveClient
@@ -36,6 +43,7 @@ import com.example.tamogachi.agent.voice.LiveAudioEngine
 import com.example.tamogachi.agent.voice.LiveConnectOutcome
 import com.example.tamogachi.agent.voice.LiveConnectionState
 import com.example.tamogachi.agent.voice.LiveFunctionCall
+import com.example.tamogachi.agent.voice.LiveScreenCapturer
 import com.example.tamogachi.agent.voice.LiveServerEvent
 import com.example.tamogachi.agent.voice.LiveSessionPhase
 import com.example.tamogachi.agent.voice.LiveSfxSynthesizer
@@ -56,16 +64,22 @@ import com.example.tamogachi.avatar.AvatarExpression
 import com.example.tamogachi.overlay.FloatingOverlayManager
 import com.example.tamogachi.service.AgentForegroundService
 import com.example.tamogachi.service.PetAccessibilityService
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration.Companion.milliseconds
@@ -73,7 +87,7 @@ import kotlin.time.Duration.Companion.seconds
 
 /**
  * Clean facade connecting the Android AccessibilityService, ForegroundService,
- * FloatingOverlayManager, LLM loop, Voice I/O, Pet stats, and UI.
+ * FloatingOverlayManager, LLM loop, Gemini Live Voice/Vision, Pet stats, and UI.
  */
 object AgentRuntime : ScreenPerceiver, ActionPerformer {
 
@@ -81,6 +95,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     private const val MAX_UI_TRANSCRIPT_MESSAGES = 20
     private const val SPOKEN_TASK_COUNTDOWN_SECONDS = 3
     const val EXTRA_REQUEST_MIC = "extra_request_mic"
+    const val EXTRA_REQUEST_SCREEN_SHARE = "extra_request_screen_share"
 
     private val runtimeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val appContextRef = AtomicReference<Context?>(null)
@@ -108,8 +123,10 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     private val _fallbackRuns = MutableStateFlow<List<TaskRunRecord>>(emptyList())
     private val _fallbackPetStats = MutableStateFlow(PetStats())
     private val _fallbackOverlayVisible = MutableStateFlow(false)
+    private val _fallbackBlindsActive = MutableStateFlow(false)
 
     private val conversationMemory = ConversationMemory()
+    private val lastConversationActivityMs = AtomicLong(System.currentTimeMillis())
 
     @Volatile
     private var perceiver: AccessibilityScreenPerceiver? = null
@@ -145,6 +162,9 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     private var liveAudioEngine: LiveAudioEngine? = null
 
     @Volatile
+    private var liveScreenCapturer: LiveScreenCapturer? = null
+
+    @Volatile
     private var petSoundEffects: PetSoundEffects? = null
 
     @Volatile
@@ -168,6 +188,18 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     @Volatile
     private var activeOutputTranscriptId: Long? = null
 
+    @Volatile
+    private var latestActivePackage: String? = null
+
+    @Volatile
+    private var pendingScreenShareConsent: CompletableDeferred<Boolean>? = null
+
+    private val uiTransitionEvents = MutableSharedFlow<Long>(
+        replay = 0,
+        extraBufferCapacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+
     private var activeInputTranscriptBuffer = StringBuilder()
     private var activeOutputTranscriptBuffer = StringBuilder()
     private val cancelledToolCallIds = mutableSetOf<String>()
@@ -186,6 +218,12 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
 
     val isOverlayVisible: StateFlow<Boolean>
         get() = overlayManager?.isVisible ?: _fallbackOverlayVisible.asStateFlow()
+
+    val isBlindsActive: StateFlow<Boolean>
+        get() = overlayManager?.isBlindsActive ?: _fallbackBlindsActive.asStateFlow()
+
+    val isOverlaySleeping: StateFlow<Boolean>
+        get() = overlayManager?.sleepingState ?: _fallbackBlindsActive.asStateFlow()
 
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext
@@ -295,6 +333,9 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                     if (current.spokenTaskUpdates && current.voiceOutputEnabled) {
                         ttsManager.speak(text, current.speechSpeed, current.recognitionLanguage)
                     }
+                },
+                awaitUiSettled = { maxWaitMs ->
+                    awaitUiSettled(maxWaitMs)
                 }
             )
 
@@ -312,32 +353,72 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                 onHideRequested = { hideOverlay(appCtx) },
                 onMicTap = {
                     val state = _voiceState.value
-                    if (state.isLiveSessionActive || state.livePhase == LiveSessionPhase.CONNECTING) {
-                        stopLiveVoice(appCtx)
-                    } else {
-                        startVoiceListening(appCtx)
+                    when {
+                        !hasRecordAudioPermission(appCtx) -> openAppForMicPermission(appCtx)
+                        state.isLiveSessionActive || state.livePhase == LiveSessionPhase.CONNECTING || state.livePhase == LiveSessionPhase.RECONNECTING ->
+                            stopLiveVoice(appCtx)
+                        else -> startVoiceListening(appCtx)
                     }
                 },
                 onCancelPendingSpokenTask = { cancelPendingSpokenTask() },
                 onStopSpeaking = { stopSpeaking() },
-                onGrantMicPermission = { openAppForMicPermission(appCtx) }
+                onGrantMicPermission = { openAppForMicPermission(appCtx) },
+                onToggleScreenShare = {
+                    if (_voiceState.value.isScreenSharing) {
+                        stopScreenShare(appCtx)
+                    } else if (!tryStartAccessibilityScreenShare(appCtx)) {
+                        openAppForScreenSharePermission(appCtx)
+                    }
+                },
+                onRefresh = { refreshCompanion(appCtx) },
+                lastConversationActivityMsProvider = { lastConversationActivityMs.get() },
+                onUserActivity = { recordConversationActivity() },
+                onEnterBlindsEffect = {
+                    if (_voiceState.value.isScreenSharing) {
+                        stopScreenShare(appCtx)
+                    }
+                    com.example.tamogachi.overlay.AmbientBlindsActivity.launch(appCtx)
+                },
+                onExitBlindsEffect = {
+                    com.example.tamogachi.overlay.AmbientBlindsActivity.closeIfShowing()
+                },
+                onAutoBlindsEntered = {
+                    appendLog("BLINDS", true, "Auto-entered Ambient Blinds mode after inactivity.")
+                },
+                onIdlePauseLive = {
+                    if (_voiceState.value.isLiveSessionActive) {
+                        stopLiveVoice(appCtx)
+                        appendLog("BLINDS", true, "Paused idle Live voice while in Ambient Blinds mode.")
+                    }
+                }
             )
 
             val soundEffects = PetSoundEffects(
                 isEnabledProvider = { repo.currentSettings().voiceOutputEnabled },
-                audioSessionIdProvider = { liveAudioEngine?.currentAudioSessionId() ?: 0 }
+                onSoundPlaybackStarted = { durationMs ->
+                    liveAudioEngine?.notifyLocalSoundPlayed(durationMs)
+                }
             )
 
             val audioEngine = LiveAudioEngine(
                 appContext = appCtx,
                 onCapturedAudioChunkBase64 = { base64Pcm, rms ->
                     geminiLiveClient?.sendAudioChunkBase64(base64Pcm)
+                    if (rms >= 0.02f) {
+                        recordConversationActivity()
+                    }
                     val smoothed = (rms * 5f).coerceIn(0f, 1f)
                     if (kotlin.math.abs(smoothed - _voiceState.value.micAudioLevel) > 0.04f) {
                         _voiceState.update { it.copy(micAudioLevel = smoothed) }
                     }
                 },
+                onCaptureGated = {
+                    if (_voiceState.value.micAudioLevel > 0f) {
+                        _voiceState.update { it.copy(micAudioLevel = 0f) }
+                    }
+                },
                 onUserSpeechEndedLocal = {
+                    recordConversationActivity()
                     if (_voiceState.value.isLiveSessionActive &&
                         !_voiceState.value.isSpeaking &&
                         _voiceState.value.livePhase == LiveSessionPhase.LISTENING
@@ -388,9 +469,16 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                 isAccessibilityConnected = { _isServiceConnected.value },
                 isOverlayVisible = { overlayManager?.isVisible?.value == true },
                 isTaskRunning = { loopController?.state?.value?.isRunning == true },
+                isScreenSharing = { _voiceState.value.isScreenSharing },
+                isBlindsActive = { overlayManager?.isBlindsActive?.value == true },
                 petStatsProvider = { petRepo.stats.value },
                 onStartAutonomousGoal = { goal -> startAutonomousTask(appCtx, goal) },
                 onStopAutonomousGoal = { stopAutonomousTask(appCtx, "Stopped by Gemini Live tool call.") },
+                onRequestStartScreenShare = { requestScreenShareAndAwait(appCtx) },
+                onStopScreenShare = { stopScreenShare(appCtx) },
+                onEnterBlindsMode = { enterBlindsMode(appCtx) },
+                onExitBlindsMode = { exitBlindsModeForPhoneAction() },
+                awaitUiSettled = { maxWaitMs -> awaitUiSettled(maxWaitMs) },
                 requestManualConfirmation = { summary, reason ->
                     val snap = screenPerceiver.latestSnapshot()
                     controller.requestExternalConfirmation(
@@ -403,6 +491,34 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                 },
                 onLogToolEvent = { success, msg ->
                     appendLog("LIVE_TOOL", success, msg)
+                }
+            )
+
+            val screenCapturer = LiveScreenCapturer(
+                appContext = appCtx,
+                activePackageProvider = { resolveLiveActivePackage() },
+                isPasswordFocusedProvider = { isPasswordFieldCurrentlyFocused() },
+                captureAccessibilityBitmapProvider = { maxWidthPx ->
+                    captureBitmapViaAccessibility(maxWidthPx)
+                },
+                onScreenFrameBase64 = { base64Jpeg ->
+                    geminiLiveClient?.sendVideoFrameBase64(base64Jpeg)
+                },
+                onPausedStateChanged = { reason ->
+                    if (_voiceState.value.screenSharePausedReason != reason) {
+                        _voiceState.update { it.copy(screenSharePausedReason = reason) }
+                        AgentForegroundService.current()?.refreshNotificationForCurrentState()
+                    }
+                },
+                onProjectionStopped = { reason ->
+                    _voiceState.update {
+                        it.copy(
+                            isScreenSharing = false,
+                            screenSharePausedReason = null,
+                            voiceError = reason ?: it.voiceError
+                        )
+                    }
+                    AgentForegroundService.current()?.onLiveSessionFinished()
                 }
             )
 
@@ -422,6 +538,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             speechInputManager = sttManager
             voiceRouterClient = router
             liveAudioEngine = audioEngine
+            liveScreenCapturer = screenCapturer
             petSoundEffects = soundEffects
             liveToolExecutor = toolExec
             geminiLiveClient = liveClient
@@ -449,12 +566,64 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
 
     internal fun onServiceDisconnected() {
         serviceRef.set(null)
+        latestActivePackage = null
         _isServiceConnected.value = false
         PetLogger.w("PetAccessibilityService disconnected.")
         appendLog(
             category = "SERVICE",
             success = false,
             message = "Accessibility service disconnected."
+        )
+    }
+
+    internal fun onAccessibilityUiEvent(packageName: String?, eventType: Int) {
+        val ownPkg = appContextRef.get()?.packageName
+        if (packageName != null && packageName != ownPkg &&
+            eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        ) {
+            latestActivePackage = packageName
+        }
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+            eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED
+        ) {
+            // Skip content-only noise coming solely from our own floating bubble overlay.
+            if (packageName == ownPkg &&
+                overlayManager?.isVisible?.value == true &&
+                eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+            ) {
+                return
+            }
+            uiTransitionEvents.tryEmit(System.currentTimeMillis())
+            liveScreenCapturer?.requestImmediateCapture()
+        }
+    }
+
+    private suspend fun awaitUiSettled(maxWaitMs: Long) {
+        val clampedWait = maxWaitMs.coerceIn(120L, 2500L)
+        val sawChange = withTimeoutOrNull(clampedWait.milliseconds) {
+            uiTransitionEvents.first()
+            true
+        } ?: false
+        if (sawChange) {
+            // Short animation settle debounce once the window transition event fires.
+            delay(160.milliseconds)
+        }
+    }
+
+    private fun resolveLiveActivePackage(): String? {
+        val service = serviceRef.get()
+        val livePkg = runCatching { service?.rootInActiveWindow?.packageName?.toString() }.getOrNull()
+        return livePkg ?: latestActivePackage
+    }
+
+    private fun isPasswordFieldCurrentlyFocused(): Boolean {
+        val service = serviceRef.get() ?: return false
+        val focused = runCatching { service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+            ?: return false
+        return ScreenTreeBuilder.isPasswordField(
+            isPasswordFlag = focused.isPassword,
+            inputType = focused.inputType
         )
     }
 
@@ -466,12 +635,17 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             speechInputManager?.hasRecordAudioPermission() == true
     }
 
+    fun recordConversationActivity() {
+        lastConversationActivityMs.set(System.currentTimeMillis())
+    }
+
     /**
      * Starts a persistent bidirectional Gemini Live voice conversation inside
      * [AgentForegroundService] after verifying runtime permissions and API key.
      */
     fun startVoiceListening(context: Context) {
         ensureInitialized(context)
+        recordConversationActivity()
         stopSpeaking()
         cancelPendingSpokenTask()
         _previewOverride.value = null
@@ -616,6 +790,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
         speechInputManager?.cancelListening()
         speechOutputManager?.stop()
         liveAudioEngine?.stopAll()
+        liveScreenCapturer?.stop()
         geminiLiveClient?.disconnect()
 
         _voiceState.update {
@@ -624,6 +799,8 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                 isSpeaking = false,
                 isLiveSessionActive = false,
                 isMicMuted = false,
+                isScreenSharing = false,
+                screenSharePausedReason = null,
                 livePhase = LiveSessionPhase.OFFLINE,
                 activeToolName = null,
                 micAudioLevel = 0f,
@@ -633,6 +810,237 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             )
         }
         AgentForegroundService.current()?.onLiveSessionFinished()
+    }
+
+    fun canUseAccessibilityScreenCapture(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+        val service = serviceRef.get() ?: return false
+        val caps = runCatching { service.serviceInfo?.capabilities ?: 0 }.getOrDefault(0)
+        return (caps and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) != 0
+    }
+
+    /**
+     * Starts live screen sharing instantly using the already-enabled Accessibility Service
+     * (`AccessibilityService.takeScreenshot`, Android 11+), avoiding any system projection dialog
+     * or bringing PetAgent to the foreground. Returns false if unavailable so caller can fall back
+     * to MediaProjection.
+     */
+    fun tryStartAccessibilityScreenShare(context: Context): Boolean {
+        ensureInitialized(context)
+        if (_voiceState.value.isScreenSharing) return true
+        if (!canUseAccessibilityScreenCapture()) return false
+        val capturer = liveScreenCapturer ?: return false
+        val started = capturer.startAccessibilityMode()
+        _voiceState.update {
+            it.copy(
+                isScreenSharing = started,
+                screenSharePausedReason = null,
+                voiceError = if (started) null else it.voiceError
+            )
+        }
+        if (started) {
+            appendLog("LIVE_SCREEN", true, "Live screen sharing started via Accessibility (zero-prompt).")
+            AgentForegroundService.current()?.refreshNotificationForCurrentState()
+        }
+        return started
+    }
+
+    private suspend fun captureBitmapViaAccessibility(maxWidthPx: Int): AccessibilityCaptureOutcome {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return AccessibilityCaptureOutcome.Failed("Requires Android 11+")
+        }
+        val service = serviceRef.get()
+            ?: return AccessibilityCaptureOutcome.Failed("Accessibility service not connected")
+
+        return withTimeoutOrNull(2_500.milliseconds) {
+            suspendCancellableCoroutine { cont ->
+                try {
+                    service.takeScreenshot(
+                        Display.DEFAULT_DISPLAY,
+                        service.mainExecutor,
+                        object : AccessibilityService.TakeScreenshotCallback {
+                            override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
+                                if (!cont.isActive) {
+                                    runCatching { screenshot.hardwareBuffer.close() }
+                                    return
+                                }
+                                try {
+                                    val hwBuffer = screenshot.hardwareBuffer
+                                    val colorSpace = screenshot.colorSpace
+                                    val hwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, colorSpace)
+                                    val software = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+                                    hwBitmap?.recycle()
+                                    runCatching { hwBuffer.close() }
+                                    if (software == null) {
+                                        cont.resumeWith(
+                                            Result.success(AccessibilityCaptureOutcome.Failed("Null screenshot bitmap"))
+                                        )
+                                        return
+                                    }
+                                    val resultBitmap = if (maxWidthPx > 0 && software.width > maxWidthPx) {
+                                        val scaledH = ((software.height.toFloat() / software.width.toFloat()) * maxWidthPx)
+                                            .toInt()
+                                            .coerceAtLeast(1)
+                                        Bitmap.createScaledBitmap(software, maxWidthPx, scaledH, true).also {
+                                            if (it !== software) software.recycle()
+                                        }
+                                    } else {
+                                        software
+                                    }
+                                    cont.resumeWith(Result.success(AccessibilityCaptureOutcome.Captured(resultBitmap)))
+                                } catch (e: Exception) {
+                                    cont.resumeWith(
+                                        Result.success(
+                                            AccessibilityCaptureOutcome.Failed(e.message ?: "Bitmap decode error")
+                                        )
+                                    )
+                                }
+                            }
+
+                            override fun onFailure(errorCode: Int) {
+                                if (!cont.isActive) return
+                                val outcome = when (errorCode) {
+                                    AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW ->
+                                        AccessibilityCaptureOutcome.SecureWindow
+                                    AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT ->
+                                        AccessibilityCaptureOutcome.RateLimited
+                                    else ->
+                                        AccessibilityCaptureOutcome.Failed("takeScreenshot error $errorCode")
+                                }
+                                cont.resumeWith(Result.success(outcome))
+                            }
+                        }
+                    )
+                } catch (e: Exception) {
+                    if (cont.isActive) {
+                        cont.resumeWith(
+                            Result.success(AccessibilityCaptureOutcome.Failed(e.message ?: "takeScreenshot exception"))
+                        )
+                    }
+                }
+            }
+        } ?: AccessibilityCaptureOutcome.Failed("Screenshot timed out")
+    }
+
+    fun openAppForScreenSharePermission(context: Context) {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            putExtra(EXTRA_REQUEST_SCREEN_SHARE, true)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+            )
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
+    suspend fun requestScreenShareAndAwait(context: Context): Boolean {
+        if (_voiceState.value.isScreenSharing) return true
+        if (tryStartAccessibilityScreenShare(context)) return true
+        val deferred = CompletableDeferred<Boolean>()
+        pendingScreenShareConsent?.complete(false)
+        pendingScreenShareConsent = deferred
+        openAppForScreenSharePermission(context.applicationContext)
+        val granted = withTimeoutOrNull(25_000.milliseconds) {
+            deferred.await()
+        } ?: false
+        if (pendingScreenShareConsent === deferred) {
+            pendingScreenShareConsent = null
+        }
+        return granted
+    }
+
+    fun onScreenSharePermissionResult(
+        context: Context,
+        resultCode: Int,
+        data: Intent?
+    ) {
+        ensureInitialized(context)
+        if (resultCode != android.app.Activity.RESULT_OK || data == null) {
+            val msg = "Screen share permission declined."
+            _voiceState.update { it.copy(voiceError = msg) }
+            appendLog("LIVE_SCREEN", false, msg)
+            pendingScreenShareConsent?.complete(false)
+            pendingScreenShareConsent = null
+            return
+        }
+        _voiceState.update { it.copy(voiceError = null) }
+        AgentForegroundService.startScreenShare(context.applicationContext, resultCode, data)
+    }
+
+    internal fun startScreenShareInsideService(resultCode: Int, data: Intent): Boolean {
+        val capturer = liveScreenCapturer ?: run {
+            pendingScreenShareConsent?.complete(false)
+            pendingScreenShareConsent = null
+            return false
+        }
+        val started = capturer.start(resultCode, data)
+        _voiceState.update {
+            it.copy(
+                isScreenSharing = started,
+                screenSharePausedReason = null
+            )
+        }
+        pendingScreenShareConsent?.complete(started)
+        pendingScreenShareConsent = null
+        appendLog("LIVE_SCREEN", started, if (started) "Live screen sharing started." else "Screen share failed.")
+        return started
+    }
+
+    fun stopScreenShare(context: Context) {
+        ensureInitialized(context)
+        stopScreenShareInternal()
+        AgentForegroundService.stopScreenShare(context.applicationContext)
+    }
+
+    internal fun stopScreenShareInternal() {
+        liveScreenCapturer?.stop()
+        overlayManager?.ensureVisibleIfShown()
+        pendingScreenShareConsent?.complete(false)
+        pendingScreenShareConsent = null
+        _voiceState.update {
+            it.copy(
+                isScreenSharing = false,
+                screenSharePausedReason = null
+            )
+        }
+    }
+
+    /**
+     * Resets/restarts the Gemini Live companion and remounts the floating bubble if stuck.
+     */
+    fun refreshCompanion(context: Context) {
+        ensureInitialized(context)
+        val appCtx = context.applicationContext
+        val shouldRestartLive = (_voiceState.value.isLiveSessionActive ||
+            _voiceState.value.livePhase != LiveSessionPhase.OFFLINE) &&
+            hasRecordAudioPermission(appCtx)
+
+        stopLiveVoiceInternal()
+        _previewOverride.value = null
+        _voiceState.update {
+            it.copy(
+                voiceError = null,
+                partialTranscript = "",
+                currentModeLabel = "Refreshed"
+            )
+        }
+
+        val overlay = overlayManager
+        if (overlay != null && overlay.isVisible.value) {
+            runtimeScope.launch {
+                overlay.hide()
+                delay(120.milliseconds)
+                overlay.show()
+                AgentForegroundService.current()?.refreshNotificationForCurrentState()
+                if (shouldRestartLive) {
+                    startVoiceListening(appCtx)
+                }
+            }
+        } else if (shouldRestartLive) {
+            startVoiceListening(appCtx)
+        }
+        appendLog("COMPANION", true, "Refreshed overlay bubble and Gemini Live state.")
     }
 
     fun cancelVoiceListening() {
@@ -847,12 +1255,14 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     private fun handleLiveServerEvent(appCtx: Context, event: LiveServerEvent) {
         when (event) {
             is LiveServerEvent.ModelAudioChunk -> {
+                recordConversationActivity()
                 if (settingsRepository?.currentSettings()?.voiceOutputEnabled != false) {
                     liveAudioEngine?.enqueueOutputAudioBase64(event.base64Pcm)
                 }
             }
 
             LiveServerEvent.Interrupted -> {
+                recordConversationActivity()
                 // Instant barge-in: flush output buffer immediately on audio thread/queue,
                 // then synchronize UI/transcript state on Main.
                 liveAudioEngine?.flushPlaybackForBargeIn()
@@ -877,6 +1287,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             }
 
             is LiveServerEvent.InputTranscription -> {
+                recordConversationActivity()
                 runtimeScope.launch {
                     activeInputTranscriptBuffer.append(event.text)
                     val combined = activeInputTranscriptBuffer.toString().trim()
@@ -899,6 +1310,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             }
 
             is LiveServerEvent.OutputTranscription -> {
+                recordConversationActivity()
                 runtimeScope.launch {
                     if (activeOutputTranscriptId == null) {
                         activeInputTranscriptId = null
@@ -918,6 +1330,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             }
 
             LiveServerEvent.TurnComplete -> {
+                recordConversationActivity()
                 liveAudioEngine?.markModelTurnComplete()
                 runtimeScope.launch {
                     activeInputTranscriptId = null
@@ -941,6 +1354,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             }
 
             is LiveServerEvent.ToolCallRequested -> {
+                recordConversationActivity()
                 executeLiveToolCallsAsync(event.calls)
             }
 
@@ -1229,6 +1643,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
         ensureInitialized(context)
         stopSpeaking()
         cancelVoiceListening()
+        com.example.tamogachi.overlay.AmbientBlindsActivity.closeIfShowing()
         AgentForegroundService.hideOverlay(context.applicationContext)
         appendLog("OVERLAY", true, "Floating Tamagotchi face hidden.")
     }
@@ -1237,7 +1652,79 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
         overlayManager?.show() == true
 
     internal fun hideOverlayInternal() {
+        com.example.tamogachi.overlay.AmbientBlindsActivity.closeIfShowing()
         overlayManager?.hide()
+    }
+
+    internal fun onBlindsActivityVisibilityChanged(visible: Boolean) {
+        overlayManager?.syncExternalBlindsState(visible)
+    }
+
+    fun onBlindsScreenTapped(context: Context) {
+        ensureInitialized(context)
+        recordConversationActivity()
+        val state = _voiceState.value
+        if (state.isSpeaking) {
+            stopSpeaking()
+            return
+        }
+        petRepository?.recordUserInteraction()
+        when {
+            !hasRecordAudioPermission(context) -> {
+                exitBlindsMode(context)
+                openAppForMicPermission(context.applicationContext)
+            }
+            state.isLiveSessionActive || state.livePhase == LiveSessionPhase.CONNECTING || state.livePhase == LiveSessionPhase.RECONNECTING ->
+                stopLiveVoice(context)
+            else ->
+                startVoiceListening(context)
+        }
+    }
+
+    fun enterBlindsMode(context: Context): Boolean {
+        ensureInitialized(context)
+        if (!canDrawOverlays(context)) {
+            appendLog("BLINDS", false, "Grant 'Appear on top' permission before putting Blinds.")
+            return false
+        }
+        recordConversationActivity()
+        if (_voiceState.value.isScreenSharing) {
+            stopScreenShare(context)
+        }
+        val mgr = overlayManager
+        if (mgr != null && mgr.isVisible.value) {
+            mgr.enterBlindsMode()
+        } else {
+            AgentForegroundService.showOverlay(context.applicationContext)
+            com.example.tamogachi.overlay.AmbientBlindsActivity.launch(context.applicationContext)
+            runtimeScope.launch {
+                delay(220.milliseconds)
+                overlayManager?.syncExternalBlindsState(true)
+            }
+        }
+        appendLog("BLINDS", true, "Ambient Blinds desk display active.")
+        return true
+    }
+
+    fun exitBlindsMode(context: Context): Boolean {
+        ensureInitialized(context)
+        recordConversationActivity()
+        com.example.tamogachi.overlay.AmbientBlindsActivity.closeIfShowing()
+        overlayManager?.exitBlindsMode()
+        appendLog("BLINDS", true, "Exited Ambient Blinds to Bubble mode.")
+        return true
+    }
+
+    private suspend fun exitBlindsModeForPhoneAction(): Boolean {
+        val wasBlinds = (overlayManager?.isBlindsActive?.value == true) ||
+            com.example.tamogachi.overlay.AmbientBlindsActivity.isShowing()
+        com.example.tamogachi.overlay.AmbientBlindsActivity.closeIfShowing()
+        overlayManager?.exitBlindsMode()
+        if (wasBlinds) {
+            delay(240.milliseconds)
+            appendLog("BLINDS", true, "Switched Blinds -> Bubble for phone action.")
+        }
+        return true
     }
 
     fun setPreviewExpression(expression: AvatarExpression?) {
@@ -1245,6 +1732,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     }
 
     fun recordPetInteraction() {
+        recordConversationActivity()
         stopSpeaking()
         petRepository?.recordUserInteraction()
     }
@@ -1253,6 +1741,8 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
 
     fun startAutonomousTask(context: Context, goal: String): Boolean {
         ensureInitialized(context)
+        recordConversationActivity()
+        overlayManager?.exitBlindsMode()
         cancelPendingSpokenTask()
         val cleanGoal = goal.trim()
         if (cleanGoal.isEmpty()) {
@@ -1271,6 +1761,14 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
 
         _previewOverride.value = null
         _voiceState.update { it.copy(currentModeLabel = "Task", lastChatEmotion = null) }
+        if (repo.currentSettings().liveScreenShareAutoStart &&
+            _voiceState.value.isLiveSessionActive &&
+            !_voiceState.value.isScreenSharing
+        ) {
+            if (!tryStartAccessibilityScreenShare(context)) {
+                openAppForScreenSharePermission(context.applicationContext)
+            }
+        }
         appendLog("AGENT", true, "Starting autonomous goal: \"$cleanGoal\"")
         AgentForegroundService.startTask(context.applicationContext, cleanGoal)
         return true
@@ -1329,7 +1827,10 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
         conversationMemoryEnabled: Boolean,
         liveModelName: String = settings.value.liveModelName,
         liveVoiceName: String = settings.value.liveVoiceName,
-        liveAutoReconnect: Boolean = settings.value.liveAutoReconnect
+        liveAutoReconnect: Boolean = settings.value.liveAutoReconnect,
+        liveScreenShareAutoStart: Boolean = settings.value.liveScreenShareAutoStart,
+        autoBlindsEnabled: Boolean = settings.value.autoBlindsEnabled,
+        autoBlindsTimeoutSeconds: Int = settings.value.autoBlindsTimeoutSeconds
     ) {
         settingsRepository?.updateSettings(
             modelName = modelName,
@@ -1343,7 +1844,10 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             conversationMemoryEnabled = conversationMemoryEnabled,
             liveModelName = liveModelName,
             liveVoiceName = liveVoiceName,
-            liveAutoReconnect = liveAutoReconnect
+            liveAutoReconnect = liveAutoReconnect,
+            liveScreenShareAutoStart = liveScreenShareAutoStart,
+            autoBlindsEnabled = autoBlindsEnabled,
+            autoBlindsTimeoutSeconds = autoBlindsTimeoutSeconds
         )
     }
 
@@ -1433,6 +1937,35 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
 
     override suspend fun openApp(packageName: String): ActionResult =
         runAction { it.openApp(packageName) }
+
+    override suspend fun openSettingsPanel(settingKey: String): ActionResult =
+        runAction { it.openSettingsPanel(settingKey) }
+
+    override suspend fun screenDimensions(): Pair<Int, Int> =
+        actionPerformer?.screenDimensions() ?: (1080 to 2340)
+
+    override suspend fun tapPercent(xPercent: Float, yPercent: Float): ActionResult =
+        runAction { it.tapPercent(xPercent, yPercent) }
+
+    override suspend fun swipeDirection(direction: String, durationMs: Long): ActionResult =
+        runAction { it.swipeDirection(direction, durationMs) }
+
+    override suspend fun swipePercent(
+        startXPercent: Float,
+        startYPercent: Float,
+        endXPercent: Float,
+        endYPercent: Float,
+        durationMs: Long
+    ): ActionResult =
+        runAction { it.swipePercent(startXPercent, startYPercent, endXPercent, endYPercent, durationMs) }
+
+    override suspend fun adjustVolume(
+        direction: String,
+        percent: Int?,
+        stream: String,
+        steps: Int
+    ): ActionResult =
+        runAction { it.adjustVolume(direction, percent, stream, steps) }
 
     fun clearLogs() {
         _logs.value = emptyList()

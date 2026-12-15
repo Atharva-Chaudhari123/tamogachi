@@ -68,6 +68,9 @@ fun AgentSettingsScreen(
     var liveAutoReconnect by remember(settings.liveAutoReconnect) {
         mutableStateOf(settings.liveAutoReconnect)
     }
+    var liveScreenShareAutoStart by remember(settings.liveScreenShareAutoStart) {
+        mutableStateOf(settings.liveScreenShareAutoStart)
+    }
     var maxStepsInput by remember(settings.maxSteps) { mutableStateOf(settings.maxSteps.toString()) }
     var confirmTimeoutInput by remember(settings.confirmationTimeoutSeconds) {
         mutableStateOf(settings.confirmationTimeoutSeconds.toString())
@@ -85,6 +88,12 @@ fun AgentSettingsScreen(
     }
     var conversationMemoryEnabled by remember(settings.conversationMemoryEnabled) {
         mutableStateOf(settings.conversationMemoryEnabled)
+    }
+    var autoBlindsEnabled by remember(settings.autoBlindsEnabled) {
+        mutableStateOf(settings.autoBlindsEnabled)
+    }
+    var autoBlindsTimeoutInput by remember(settings.autoBlindsTimeoutSeconds) {
+        mutableStateOf(settings.autoBlindsTimeoutSeconds.toString())
     }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
@@ -372,6 +381,29 @@ fun AgentSettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
+                                text = "Auto-request screen share on visual tasks",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "Automatically prompts for MediaProjection when starting a phone task during a Live session.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = liveScreenShareAutoStart,
+                            onCheckedChange = { liveScreenShareAutoStart = it }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
                                 text = "Voice output (Text-to-Speech)",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium
@@ -472,6 +504,40 @@ fun AgentSettingsScreen(
                         )
                     }
 
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Auto-put Desk Blinds on inactivity",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "Shows full-screen black Tamagotchi display when idle (tapping wakes Alexa Live mode).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = autoBlindsEnabled,
+                            onCheckedChange = { autoBlindsEnabled = it }
+                        )
+                    }
+
+                    if (autoBlindsEnabled) {
+                        OutlinedTextField(
+                            value = autoBlindsTimeoutInput,
+                            onValueChange = { autoBlindsTimeoutInput = it.filter(Char::isDigit) },
+                            label = { Text("Auto-blinds idle timeout (seconds, default 90)") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
                     OutlinedButton(
                         onClick = {
                             AgentRuntime.clearConversationMemory()
@@ -488,6 +554,8 @@ fun AgentSettingsScreen(
                                 ?: AgentSettings.DEFAULT_MAX_STEPS
                             val parsedTimeout = confirmTimeoutInput.trim().toIntOrNull()
                                 ?: AgentSettings.DEFAULT_CONFIRMATION_TIMEOUT_SECONDS
+                            val parsedBlindsTimeout = autoBlindsTimeoutInput.trim().toIntOrNull()
+                                ?: AgentSettings.DEFAULT_AUTO_BLINDS_TIMEOUT_SECONDS
                             AgentRuntime.updateSettings(
                                 modelName = modelNameInput,
                                 maxSteps = parsedSteps,
@@ -500,10 +568,13 @@ fun AgentSettingsScreen(
                                 conversationMemoryEnabled = conversationMemoryEnabled,
                                 liveModelName = liveModelNameInput,
                                 liveVoiceName = liveVoiceName,
-                                liveAutoReconnect = liveAutoReconnect
+                                liveAutoReconnect = liveAutoReconnect,
+                                liveScreenShareAutoStart = liveScreenShareAutoStart,
+                                autoBlindsEnabled = autoBlindsEnabled,
+                                autoBlindsTimeoutSeconds = parsedBlindsTimeout
                             )
                             statusBanner = "Settings saved (live=${liveModelNameInput.trim()}, " +
-                                "voice=$liveVoiceName, loop=${modelNameInput.trim()})."
+                                "voice=$liveVoiceName, blinds=${parsedBlindsTimeout}s)."
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {

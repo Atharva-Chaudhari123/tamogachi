@@ -141,6 +141,8 @@ class Phase3AvatarAndPetTest {
                 override suspend fun scrollForward() = ActionResult(true, "SCROLL_FWD", "ok")
                 override suspend fun scrollBackward() = ActionResult(true, "SCROLL_BWD", "ok")
                 override suspend fun openApp(packageName: String) = ActionResult(true, "OPEN_APP", "ok")
+                override suspend fun openSettingsPanel(settingKey: String) =
+                    ActionResult(true, "OPEN_SETTINGS", "ok")
             }
 
             var finished = false

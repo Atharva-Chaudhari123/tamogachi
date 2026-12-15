@@ -117,7 +117,7 @@ object LiveSfxSynthesizer {
  */
 class PetSoundEffects(
     private val isEnabledProvider: () -> Boolean = { true },
-    private val audioSessionIdProvider: () -> Int = { 0 }
+    private val onSoundPlaybackStarted: (durationMs: Long) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -126,6 +126,8 @@ class PetSoundEffects(
         scope.launch {
             val pcm = LiveSfxSynthesizer.synthesize(effect)
             if (pcm.isEmpty()) return@launch
+            val durationMs = (pcm.size / 2L * 1000L) / LiveSfxSynthesizer.SAMPLE_RATE_HZ
+            onSoundPlaybackStarted(durationMs)
             var track: AudioTrack? = null
             try {
                 val attributes = AudioAttributes.Builder()
@@ -137,19 +139,14 @@ class PetSoundEffects(
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
-                val builder = AudioTrack.Builder()
+                track = AudioTrack.Builder()
                     .setAudioAttributes(attributes)
                     .setAudioFormat(format)
                     .setTransferMode(AudioTrack.MODE_STATIC)
                     .setBufferSizeInBytes(pcm.size)
-                val sessionId = audioSessionIdProvider()
-                if (sessionId > 0) {
-                    builder.setSessionId(sessionId)
-                }
-                track = builder.build()
+                    .build()
                 track.write(pcm, 0, pcm.size)
                 track.play()
-                val durationMs = (pcm.size / 2L * 1000L) / LiveSfxSynthesizer.SAMPLE_RATE_HZ
                 Thread.sleep(durationMs + 45L)
             } catch (e: Exception) {
                 PetLogger.w("PetSoundEffects playback skipped for ${effect.name}: ${e.message}")

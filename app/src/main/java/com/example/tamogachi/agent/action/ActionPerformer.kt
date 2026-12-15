@@ -33,4 +33,30 @@ interface ActionPerformer {
     suspend fun scrollForward(): ActionResult
     suspend fun scrollBackward(): ActionResult
     suspend fun openApp(packageName: String): ActionResult
+    suspend fun openSettingsPanel(settingKey: String): ActionResult
+
+    suspend fun screenDimensions(): Pair<Int, Int> = 1080 to 2340
+
+    suspend fun tapPercent(xPercent: Float, yPercent: Float): ActionResult =
+        ActionResult(false, "TAP_PERCENT", "Percentage tap not implemented.")
+
+    suspend fun swipeDirection(direction: String, durationMs: Long = 320L): ActionResult =
+        ActionResult(false, "SWIPE($direction)", "Directional swipe not implemented.")
+
+    suspend fun swipePercent(
+        startXPercent: Float,
+        startYPercent: Float,
+        endXPercent: Float,
+        endYPercent: Float,
+        durationMs: Long = 300L
+    ): ActionResult =
+        ActionResult(false, "SWIPE_PERCENT", "Percentage swipe not implemented.")
+
+    suspend fun adjustVolume(
+        direction: String,
+        percent: Int? = null,
+        stream: String = "auto",
+        steps: Int = 2
+    ): ActionResult =
+        ActionResult(false, "ADJUST_VOLUME", "Volume control not implemented.")
 }

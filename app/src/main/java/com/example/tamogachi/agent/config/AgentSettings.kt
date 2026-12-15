@@ -13,6 +13,7 @@ data class AgentSettings(
     val liveModelName: String = DEFAULT_LIVE_MODEL_NAME,
     val liveVoiceName: String = DEFAULT_LIVE_VOICE_NAME,
     val liveAutoReconnect: Boolean = true,
+    val liveScreenShareAutoStart: Boolean = false,
     val maxSteps: Int = DEFAULT_MAX_STEPS,
     val sendScreenshots: Boolean = false,
     val confirmationTimeoutSeconds: Int = DEFAULT_CONFIRMATION_TIMEOUT_SECONDS,
@@ -21,6 +22,8 @@ data class AgentSettings(
     val recognitionLanguage: String = DEFAULT_RECOGNITION_LANGUAGE,
     val spokenTaskUpdates: Boolean = false,
     val conversationMemoryEnabled: Boolean = true,
+    val autoBlindsEnabled: Boolean = true,
+    val autoBlindsTimeoutSeconds: Int = DEFAULT_AUTO_BLINDS_TIMEOUT_SECONDS,
     val hasApiKey: Boolean = false
 ) {
     companion object {
@@ -28,12 +31,16 @@ data class AgentSettings(
         const val DEFAULT_LIVE_MODEL_NAME = "gemini-4-live"
         const val DEFAULT_LIVE_VOICE_NAME = "Aoede"
         val SUPPORTED_LIVE_VOICES = listOf("Aoede", "Puck", "Kore", "Charon", "Fenrir")
+        const val DEFAULT_COMPRESSION_TRIGGER_TOKENS = 60_000
         const val DEFAULT_MAX_STEPS = 20
         const val MIN_STEPS = 1
         const val MAX_STEPS_CAP = 50
         const val DEFAULT_CONFIRMATION_TIMEOUT_SECONDS = 60
         const val MIN_CONFIRMATION_TIMEOUT_SECONDS = 10
         const val MAX_CONFIRMATION_TIMEOUT_SECONDS = 300
+        const val DEFAULT_AUTO_BLINDS_TIMEOUT_SECONDS = 90 // 1.5 minutes
+        const val MIN_AUTO_BLINDS_TIMEOUT_SECONDS = 30
+        const val MAX_AUTO_BLINDS_TIMEOUT_SECONDS = 600
         const val DEFAULT_SPEECH_SPEED = 1.0f
         const val MIN_SPEECH_SPEED = 0.6f
         const val MAX_SPEECH_SPEED = 1.6f
@@ -87,7 +94,10 @@ class AgentSettingsRepository(context: Context) {
         conversationMemoryEnabled: Boolean = currentSettings().conversationMemoryEnabled,
         liveModelName: String = currentSettings().liveModelName,
         liveVoiceName: String = currentSettings().liveVoiceName,
-        liveAutoReconnect: Boolean = currentSettings().liveAutoReconnect
+        liveAutoReconnect: Boolean = currentSettings().liveAutoReconnect,
+        liveScreenShareAutoStart: Boolean = currentSettings().liveScreenShareAutoStart,
+        autoBlindsEnabled: Boolean = currentSettings().autoBlindsEnabled,
+        autoBlindsTimeoutSeconds: Int = currentSettings().autoBlindsTimeoutSeconds
     ) {
         val cleanModel = modelName.trim().ifEmpty { AgentSettings.DEFAULT_MODEL_NAME }
         val cleanLiveModel = liveModelName.trim().ifEmpty { AgentSettings.DEFAULT_LIVE_MODEL_NAME }
@@ -97,6 +107,10 @@ class AgentSettingsRepository(context: Context) {
         val cleanTimeout = confirmationTimeoutSeconds.coerceIn(
             AgentSettings.MIN_CONFIRMATION_TIMEOUT_SECONDS,
             AgentSettings.MAX_CONFIRMATION_TIMEOUT_SECONDS
+        )
+        val cleanBlindsTimeout = autoBlindsTimeoutSeconds.coerceIn(
+            AgentSettings.MIN_AUTO_BLINDS_TIMEOUT_SECONDS,
+            AgentSettings.MAX_AUTO_BLINDS_TIMEOUT_SECONDS
         )
         val cleanSpeed = speechSpeed.coerceIn(
             AgentSettings.MIN_SPEECH_SPEED,
@@ -110,6 +124,7 @@ class AgentSettingsRepository(context: Context) {
             .putString(KEY_LIVE_MODEL_NAME, cleanLiveModel)
             .putString(KEY_LIVE_VOICE_NAME, cleanLiveVoice)
             .putBoolean(KEY_LIVE_AUTO_RECONNECT, liveAutoReconnect)
+            .putBoolean(KEY_LIVE_SCREEN_AUTO_START, liveScreenShareAutoStart)
             .putInt(KEY_MAX_STEPS, cleanMaxSteps)
             .putBoolean(KEY_SEND_SCREENSHOTS, sendScreenshots)
             .putInt(KEY_CONFIRMATION_TIMEOUT_S, cleanTimeout)
@@ -118,6 +133,8 @@ class AgentSettingsRepository(context: Context) {
             .putString(KEY_RECOGNITION_LANGUAGE, cleanLang)
             .putBoolean(KEY_SPOKEN_TASK_UPDATES, spokenTaskUpdates)
             .putBoolean(KEY_CONVERSATION_MEMORY_ENABLED, conversationMemoryEnabled)
+            .putBoolean(KEY_AUTO_BLINDS_ENABLED, autoBlindsEnabled)
+            .putInt(KEY_AUTO_BLINDS_TIMEOUT_S, cleanBlindsTimeout)
             .apply()
 
         refresh()
@@ -157,6 +174,7 @@ class AgentSettingsRepository(context: Context) {
             ?.takeIf { it in AgentSettings.SUPPORTED_LIVE_VOICES }
             ?: AgentSettings.DEFAULT_LIVE_VOICE_NAME
         val liveReconnect = prefs.getBoolean(KEY_LIVE_AUTO_RECONNECT, true)
+        val liveScreenAutoStart = prefs.getBoolean(KEY_LIVE_SCREEN_AUTO_START, false)
         val steps = prefs.getInt(KEY_MAX_STEPS, AgentSettings.DEFAULT_MAX_STEPS)
             .coerceIn(AgentSettings.MIN_STEPS, AgentSettings.MAX_STEPS_CAP)
         val screenshots = prefs.getBoolean(KEY_SEND_SCREENSHOTS, false)
@@ -175,6 +193,14 @@ class AgentSettingsRepository(context: Context) {
             ?: AgentSettings.DEFAULT_RECOGNITION_LANGUAGE
         val spokenUpdates = prefs.getBoolean(KEY_SPOKEN_TASK_UPDATES, false)
         val memoryEnabled = prefs.getBoolean(KEY_CONVERSATION_MEMORY_ENABLED, true)
+        val autoBlinds = prefs.getBoolean(KEY_AUTO_BLINDS_ENABLED, true)
+        val blindsTimeout = prefs.getInt(
+            KEY_AUTO_BLINDS_TIMEOUT_S,
+            AgentSettings.DEFAULT_AUTO_BLINDS_TIMEOUT_SECONDS
+        ).coerceIn(
+            AgentSettings.MIN_AUTO_BLINDS_TIMEOUT_SECONDS,
+            AgentSettings.MAX_AUTO_BLINDS_TIMEOUT_SECONDS
+        )
         val hasKey = secureKeyStore.hasApiKey()
 
         return AgentSettings(
@@ -182,6 +208,7 @@ class AgentSettingsRepository(context: Context) {
             liveModelName = liveModel,
             liveVoiceName = liveVoice,
             liveAutoReconnect = liveReconnect,
+            liveScreenShareAutoStart = liveScreenAutoStart,
             maxSteps = steps,
             sendScreenshots = screenshots,
             confirmationTimeoutSeconds = timeoutSeconds,
@@ -190,6 +217,8 @@ class AgentSettingsRepository(context: Context) {
             recognitionLanguage = lang,
             spokenTaskUpdates = spokenUpdates,
             conversationMemoryEnabled = memoryEnabled,
+            autoBlindsEnabled = autoBlinds,
+            autoBlindsTimeoutSeconds = blindsTimeout,
             hasApiKey = hasKey
         )
     }
@@ -200,6 +229,7 @@ class AgentSettingsRepository(context: Context) {
         const val KEY_LIVE_MODEL_NAME = "live_model_name"
         const val KEY_LIVE_VOICE_NAME = "live_voice_name"
         const val KEY_LIVE_AUTO_RECONNECT = "live_auto_reconnect"
+        const val KEY_LIVE_SCREEN_AUTO_START = "live_screen_auto_start"
         const val KEY_MAX_STEPS = "max_steps"
         const val KEY_SEND_SCREENSHOTS = "send_screenshots"
         const val KEY_CONFIRMATION_TIMEOUT_S = "confirmation_timeout_seconds"
@@ -208,6 +238,8 @@ class AgentSettingsRepository(context: Context) {
         const val KEY_RECOGNITION_LANGUAGE = "recognition_language"
         const val KEY_SPOKEN_TASK_UPDATES = "spoken_task_updates"
         const val KEY_CONVERSATION_MEMORY_ENABLED = "conversation_memory_enabled"
+        const val KEY_AUTO_BLINDS_ENABLED = "auto_blinds_enabled"
+        const val KEY_AUTO_BLINDS_TIMEOUT_S = "auto_blinds_timeout_seconds"
         const val KEY_OVERLAY_X = "overlay_x"
         const val KEY_OVERLAY_Y = "overlay_y"
         const val KEY_OVERLAY_RIGHT = "overlay_snapped_right"

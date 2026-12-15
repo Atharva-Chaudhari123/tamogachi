@@ -104,6 +104,9 @@ class AgentLoopController(
     private val isOverlayVisibleProvider: () -> Boolean = { false },
     private val onTaskOutcome: (AgentLoopPhase) -> Unit = {},
     private val onSpeakTaskUpdate: (String) -> Unit = {},
+    private val awaitUiSettled: suspend (maxWaitMs: Long) -> Unit = { maxWait ->
+        delay(minOf(DEFAULT_STEP_SETTLE_MS, maxWait).milliseconds)
+    },
     private val initialSettleDelayMs: Long = INITIAL_SETTLE_MS,
     private val stepSettleDelayMs: Long = STEP_SETTLE_MS
 ) {
@@ -527,14 +530,14 @@ class AgentLoopController(
                     break
                 }
 
-                // 6. SETTLE
+                // 6. EVENT-DRIVEN SETTLE
                 _state.update {
                     it.copy(
                         phase = AgentLoopPhase.SETTLING,
-                        statusMessage = "Waiting for screen to settle..."
+                        statusMessage = "Waiting for screen update..."
                     )
                 }
-                delay(stepSettleDelayMs.milliseconds)
+                awaitUiSettled(stepSettleDelayMs)
             }
         } catch (ce: CancellationException) {
             finalPhase = AgentLoopPhase.STOPPED
@@ -699,8 +702,9 @@ class AgentLoopController(
     }
 
     private companion object {
-        const val INITIAL_SETTLE_MS = 400L
-        const val STEP_SETTLE_MS = 1200L
-        const val RETRY_BACKOFF_MS = 800L
+        const val INITIAL_SETTLE_MS = 150L
+        const val STEP_SETTLE_MS = 900L
+        const val DEFAULT_STEP_SETTLE_MS = 900L
+        const val RETRY_BACKOFF_MS = 600L
     }
 }

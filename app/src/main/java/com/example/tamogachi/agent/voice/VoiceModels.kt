@@ -72,6 +72,8 @@ data class VoiceUiState(
     val isSpeaking: Boolean = false,
     val isLiveSessionActive: Boolean = false,
     val isMicMuted: Boolean = false,
+    val isScreenSharing: Boolean = false,
+    val screenSharePausedReason: String? = null,
     val livePhase: LiveSessionPhase = LiveSessionPhase.OFFLINE,
     val activeToolName: String? = null,
     val micAudioLevel: Float = 0f,

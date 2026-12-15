@@ -19,15 +19,48 @@ class LiveToolExecutor(
     private val isAccessibilityConnected: () -> Boolean,
     private val isOverlayVisible: () -> Boolean,
     private val isTaskRunning: () -> Boolean,
+    private val isScreenSharing: () -> Boolean = { false },
+    private val isBlindsActive: () -> Boolean = { false },
     private val petStatsProvider: () -> PetStats,
     private val onStartAutonomousGoal: (String) -> Boolean,
     private val onStopAutonomousGoal: () -> Unit,
+    private val onRequestStartScreenShare: suspend () -> Boolean = { false },
+    private val onStopScreenShare: () -> Unit = {},
+    private val onEnterBlindsMode: suspend () -> Boolean = { false },
+    private val onExitBlindsMode: suspend () -> Boolean = { true },
+    private val awaitUiSettled: suspend (maxWaitMs: Long) -> Unit = {},
     private val requestManualConfirmation: suspend (actionSummary: String, reason: String) -> Boolean,
     private val onLogToolEvent: (success: Boolean, message: String) -> Unit
 ) {
 
     suspend fun execute(call: LiveFunctionCall): LiveToolResponseItem {
+        ensureBubbleModeIfPhoneAction(call.name)
+
         val resultMap = when (call.name) {
+            LiveToolDeclarations.TOOL_ENTER_BLINDS_MODE -> {
+                val entered = onEnterBlindsMode()
+                onLogToolEvent(entered, "Live tool enter_blinds_mode() -> entered=$entered")
+                linkedMapOf<String, Any?>(
+                    "success" to entered,
+                    "blinds_active" to entered,
+                    "message" to if (entered) {
+                        "Ambient Blinds mode is now active showing the large Tamagotchi face."
+                    } else {
+                        "Could not enable Blinds mode (ensure overlay permission is granted)."
+                    }
+                )
+            }
+
+            LiveToolDeclarations.TOOL_EXIT_BLINDS_MODE -> {
+                val exited = onExitBlindsMode()
+                onLogToolEvent(exited, "Live tool exit_blinds_mode() -> exited=$exited")
+                linkedMapOf<String, Any?>(
+                    "success" to exited,
+                    "blinds_active" to false,
+                    "message" to "Switched back to Bubble mode so the normal phone screen is visible."
+                )
+            }
+
             LiveToolDeclarations.TOOL_GET_PET_STATUS -> {
                 val stats = petStatsProvider()
                 linkedMapOf<String, Any?>(
@@ -38,6 +71,7 @@ class LiveToolExecutor(
                     "is_bored" to stats.isBored,
                     "accessibility_connected" to isAccessibilityConnected(),
                     "overlay_visible" to isOverlayVisible(),
+                    "blinds_active" to isBlindsActive(),
                     "task_running" to isTaskRunning()
                 )
             }
@@ -72,15 +106,49 @@ class LiveToolExecutor(
                 )
             }
 
+            LiveToolDeclarations.TOOL_START_SCREEN_SHARE -> {
+                if (isScreenSharing()) {
+                    onLogToolEvent(true, "Live tool start_screen_share() -> already active")
+                    linkedMapOf<String, Any?>(
+                        "success" to true,
+                        "already_active" to true,
+                        "message" to "Live screen sharing is already active."
+                    )
+                } else {
+                    val started = onRequestStartScreenShare()
+                    onLogToolEvent(started, "Live tool start_screen_share() -> started=$started")
+                    linkedMapOf<String, Any?>(
+                        "success" to started,
+                        "message" to if (started) {
+                            "Screen sharing is now active. Live frames of the phone screen are streaming."
+                        } else {
+                            "Screen share was cancelled or permission was not granted."
+                        }
+                    )
+                }
+            }
+
+            LiveToolDeclarations.TOOL_STOP_SCREEN_SHARE -> {
+                onStopScreenShare()
+                onLogToolEvent(true, "Live tool stop_screen_share()")
+                linkedMapOf<String, Any?>(
+                    "success" to true,
+                    "message" to "Stopped live screen sharing."
+                )
+            }
+
             LiveToolDeclarations.TOOL_GET_SCREEN_STATE -> {
                 val snapshot = perceiver.captureScreen()
                 val ok = snapshot.status == PerceptionStatus.SUCCESS
+                val (w, h) = actionPerformer.screenDimensions()
                 onLogToolEvent(ok, "Live tool get_screen_state() -> ${snapshot.status.name}")
                 linkedMapOf<String, Any?>(
                     "success" to ok,
                     "status" to snapshot.status.name,
                     "package_name" to (snapshot.packageName ?: ""),
                     "window_title" to (snapshot.windowTitle ?: ""),
+                    "screen_width" to w,
+                    "screen_height" to h,
                     "screen_compact" to snapshot.toCompactString(),
                     "note" to (snapshot.note ?: "")
                 )
@@ -102,14 +170,44 @@ class LiveToolExecutor(
                 }
             }
 
+            LiveToolDeclarations.TOOL_OPEN_SETTINGS_PANEL -> {
+                val setting = (call.args["setting"] as? String)?.trim().orEmpty()
+                if (setting.isEmpty()) {
+                    errorResult("Missing 'setting' parameter.")
+                } else {
+                    val res = actionPerformer.openSettingsPanel(setting)
+                    onLogToolEvent(res.success, "Live tool open_settings_panel($setting) -> ${res.message}")
+                    actionResultWithPostScreen(res)
+                }
+            }
+
+            LiveToolDeclarations.TOOL_ADJUST_VOLUME -> {
+                val dir = (call.args["direction"] as? String)?.trim().orEmpty().ifEmpty { "down" }
+                val percent = (call.args["percent"] as? Number)?.toInt()
+                val stream = (call.args["stream"] as? String)?.trim().orEmpty().ifEmpty { "auto" }
+                val steps = (call.args["steps"] as? Number)?.toInt() ?: 2
+                val res = actionPerformer.adjustVolume(
+                    direction = dir,
+                    percent = percent,
+                    stream = stream,
+                    steps = steps
+                )
+                onLogToolEvent(res.success, "Live tool adjust_volume($dir, stream=$stream) -> ${res.message}")
+                linkedMapOf<String, Any?>(
+                    "success" to res.success,
+                    "action" to res.actionName,
+                    "message" to res.message
+                )
+            }
+
             LiveToolDeclarations.TOOL_PRESS_BACK ->
-                actionResultToMap(actionPerformer.performBack())
+                actionResultWithPostScreen(actionPerformer.performBack())
 
             LiveToolDeclarations.TOOL_PRESS_HOME ->
-                actionResultToMap(actionPerformer.performHome())
+                actionResultWithPostScreen(actionPerformer.performHome())
 
             LiveToolDeclarations.TOOL_PRESS_RECENTS ->
-                actionResultToMap(actionPerformer.performRecents())
+                actionResultWithPostScreen(actionPerformer.performRecents())
 
             LiveToolDeclarations.TOOL_CLICK_ELEMENT -> {
                 val idx = (call.args["index"] as? Number)?.toInt()
@@ -128,44 +226,83 @@ class LiveToolExecutor(
             }
 
             LiveToolDeclarations.TOOL_TAP_SCREEN -> {
+                val xPct = (call.args["x_percent"] as? Number)?.toFloat()
+                val yPct = (call.args["y_percent"] as? Number)?.toFloat()
                 val x = (call.args["x"] as? Number)?.toFloat()
                 val y = (call.args["y"] as? Number)?.toFloat()
-                if (x == null || y == null) {
-                    errorResult("Missing x or y coordinates.")
-                } else {
-                    val decision = dummyDecision(
-                        action = LlmDecision.ACTION_TAP,
-                        x = x,
-                        y = y,
-                        message = "Tap at (${x.toInt()}, ${y.toInt()})"
-                    )
-                    executeWithSafety(decision, "tap_screen(${x.toInt()},${y.toInt()})") {
-                        actionPerformer.tapAt(x, y)
+                when {
+                    xPct != null && yPct != null -> {
+                        val decision = dummyDecision(
+                            action = LlmDecision.ACTION_TAP,
+                            message = "Tap at (${xPct.toInt()}%, ${yPct.toInt()}%)"
+                        )
+                        executeWithSafety(decision, "tap_screen(${xPct.toInt()}%,${yPct.toInt()}%)") {
+                            actionPerformer.tapPercent(xPct, yPct)
+                        }
                     }
+                    x != null && y != null -> {
+                        val decision = dummyDecision(
+                            action = LlmDecision.ACTION_TAP,
+                            x = x,
+                            y = y,
+                            message = "Tap at (${x.toInt()}, ${y.toInt()})"
+                        )
+                        executeWithSafety(decision, "tap_screen(${x.toInt()},${y.toInt()})") {
+                            actionPerformer.tapAt(x, y)
+                        }
+                    }
+                    else -> errorResult("Provide (x_percent, y_percent) or pixel (x, y).")
                 }
             }
 
             LiveToolDeclarations.TOOL_SWIPE_SCREEN -> {
+                val dir = (call.args["direction"] as? String)?.trim().orEmpty()
+                val sxPct = (call.args["start_x_percent"] as? Number)?.toFloat()
+                val syPct = (call.args["start_y_percent"] as? Number)?.toFloat()
+                val exPct = (call.args["end_x_percent"] as? Number)?.toFloat()
+                val eyPct = (call.args["end_y_percent"] as? Number)?.toFloat()
                 val sx = (call.args["start_x"] as? Number)?.toFloat()
                 val sy = (call.args["start_y"] as? Number)?.toFloat()
                 val ex = (call.args["end_x"] as? Number)?.toFloat()
                 val ey = (call.args["end_y"] as? Number)?.toFloat()
-                val dur = (call.args["duration_ms"] as? Number)?.toLong() ?: 300L
-                if (sx == null || sy == null || ex == null || ey == null) {
-                    errorResult("Missing swipe coordinates.")
-                } else {
-                    val decision = dummyDecision(
-                        action = LlmDecision.ACTION_SWIPE,
-                        startX = sx,
-                        startY = sy,
-                        endX = ex,
-                        endY = ey,
-                        durationMs = dur,
-                        message = "Swipe screen"
-                    )
-                    executeWithSafety(decision, "swipe_screen") {
-                        actionPerformer.swipe(sx, sy, ex, ey, dur)
+                val dur = (call.args["duration_ms"] as? Number)?.toLong() ?: 320L
+
+                when {
+                    dir.isNotEmpty() -> {
+                        val decision = dummyDecision(
+                            action = LlmDecision.ACTION_SWIPE,
+                            durationMs = dur,
+                            message = "Swipe $dir"
+                        )
+                        executeWithSafety(decision, "swipe_screen($dir)") {
+                            actionPerformer.swipeDirection(dir, dur)
+                        }
                     }
+                    sxPct != null && syPct != null && exPct != null && eyPct != null -> {
+                        val decision = dummyDecision(
+                            action = LlmDecision.ACTION_SWIPE,
+                            durationMs = dur,
+                            message = "Swipe (${sxPct.toInt()}%,${syPct.toInt()}%)->(${exPct.toInt()}%,${eyPct.toInt()}%)"
+                        )
+                        executeWithSafety(decision, "swipe_screen_percent") {
+                            actionPerformer.swipePercent(sxPct, syPct, exPct, eyPct, dur)
+                        }
+                    }
+                    sx != null && sy != null && ex != null && ey != null -> {
+                        val decision = dummyDecision(
+                            action = LlmDecision.ACTION_SWIPE,
+                            startX = sx,
+                            startY = sy,
+                            endX = ex,
+                            endY = ey,
+                            durationMs = dur,
+                            message = "Swipe screen"
+                        )
+                        executeWithSafety(decision, "swipe_screen") {
+                            actionPerformer.swipe(sx, sy, ex, ey, dur)
+                        }
+                    }
+                    else -> errorResult("Provide 'direction' or start/end coordinates.")
                 }
             }
 
@@ -187,12 +324,29 @@ class LiveToolExecutor(
 
             LiveToolDeclarations.TOOL_SCROLL_SCREEN -> {
                 val dir = (call.args["direction"] as? String)?.trim()?.lowercase() ?: "forward"
-                val result = if (dir == "backward" || dir == "up") {
-                    actionPerformer.scrollBackward()
-                } else {
-                    actionPerformer.scrollForward()
+                val pkg = perceiver.latestSnapshot()?.packageName.orEmpty().lowercase()
+                val isLauncherHome = pkg.contains("launcher") || pkg.contains("trebuchet")
+
+                val result = when {
+                    dir == "left" || dir == "right" -> actionPerformer.swipeDirection(dir)
+                    isLauncherHome && (dir == "up" || dir == "down" || dir == "app_drawer") ->
+                        actionPerformer.swipeDirection(dir)
+                    dir == "backward" -> actionPerformer.scrollBackward()
+                    dir == "up" -> {
+                        val scrollRes = actionPerformer.scrollBackward()
+                        if (scrollRes.success) scrollRes else actionPerformer.swipeDirection("up")
+                    }
+                    dir == "down" -> {
+                        val scrollRes = actionPerformer.scrollForward()
+                        if (scrollRes.success) scrollRes else actionPerformer.swipeDirection("down")
+                    }
+                    else -> {
+                        val scrollRes = actionPerformer.scrollForward()
+                        if (scrollRes.success) scrollRes else actionPerformer.swipeDirection("up")
+                    }
                 }
-                actionResultToMap(result)
+                onLogToolEvent(result.success, "Live tool scroll_screen($dir) -> ${result.message}")
+                actionResultWithPostScreen(result)
             }
 
             else -> errorResult("Unknown tool '${call.name}'.")
@@ -203,6 +357,17 @@ class LiveToolExecutor(
             name = call.name,
             response = linkedMapOf("output" to resultMap)
         )
+    }
+
+    private suspend fun ensureBubbleModeIfPhoneAction(toolName: String) {
+        val keepBlinds = toolName == LiveToolDeclarations.TOOL_GET_PET_STATUS ||
+            toolName == LiveToolDeclarations.TOOL_ADJUST_VOLUME ||
+            toolName == LiveToolDeclarations.TOOL_ENTER_BLINDS_MODE ||
+            toolName == LiveToolDeclarations.TOOL_STOP_PHONE_TASK ||
+            toolName == LiveToolDeclarations.TOOL_STOP_SCREEN_SHARE
+        if (!keepBlinds && isBlindsActive()) {
+            onExitBlindsMode()
+        }
     }
 
     private suspend fun executeWithSafety(
@@ -229,14 +394,30 @@ class LiveToolExecutor(
         }
         val res = perform()
         onLogToolEvent(res.success, "Live tool $summary -> ${res.message}")
-        return actionResultToMap(res)
+        return actionResultWithPostScreen(res)
     }
 
-    private fun actionResultToMap(res: ActionResult): Map<String, Any?> = linkedMapOf(
-        "success" to res.success,
-        "action" to res.actionName,
-        "message" to res.message
-    )
+    private suspend fun actionResultWithPostScreen(res: ActionResult): Map<String, Any?> {
+        if (!res.success || !isAccessibilityConnected()) {
+            return linkedMapOf(
+                "success" to res.success,
+                "action" to res.actionName,
+                "message" to res.message
+            )
+        }
+        awaitUiSettled(400L)
+        val after = perceiver.captureScreen()
+        val (w, h) = actionPerformer.screenDimensions()
+        return linkedMapOf(
+            "success" to res.success,
+            "action" to res.actionName,
+            "message" to res.message,
+            "package_name" to (after.packageName ?: ""),
+            "screen_width" to w,
+            "screen_height" to h,
+            "screen_compact_after" to after.toCompactString()
+        )
+    }
 
     private fun errorResult(msg: String): Map<String, Any?> = linkedMapOf(
         "success" to false,

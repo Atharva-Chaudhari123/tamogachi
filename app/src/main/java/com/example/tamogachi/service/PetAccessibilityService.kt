@@ -25,9 +25,9 @@ class PetAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Intentionally lightweight for Stage 1 (on-demand perception).
-        // Future stages can react to notifications, window transitions, or
-        // proactive triggers here.
+        if (event == null) return
+        val pkg = event.packageName?.toString()
+        AgentRuntime.onAccessibilityUiEvent(pkg, event.eventType)
     }
 
     override fun onInterrupt() {

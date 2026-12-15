@@ -8,10 +8,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.Rect
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import com.example.tamogachi.agent.model.ActionResult
 import com.example.tamogachi.agent.perception.AccessibilityScreenPerceiver
@@ -20,7 +23,74 @@ import com.example.tamogachi.agent.util.PetLogger
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
+import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
+
+data class SwipeSpec(
+    val startX: Float,
+    val startY: Float,
+    val endX: Float,
+    val endY: Float,
+    val durationMs: Long
+)
+
+/**
+ * Pure Kotlin gesture coordinate helpers for normalized percentage and directional swipes.
+ */
+object ScreenGestureGeometry {
+
+    fun percentToPx(percent: Float, totalPx: Int): Float =
+        (percent.coerceIn(0f, 100f) / 100f) * totalPx.coerceAtLeast(1).toFloat()
+
+    fun swipeSpecForDirection(
+        direction: String,
+        widthPx: Int,
+        heightPx: Int,
+        durationMs: Long = 320L
+    ): SwipeSpec? {
+        val w = widthPx.coerceAtLeast(320).toFloat()
+        val h = heightPx.coerceAtLeast(480).toFloat()
+        val clampedDuration = durationMs.coerceIn(120L, 2000L)
+        return when (direction.trim().lowercase()) {
+            "up", "app_drawer", "open_app_drawer" -> SwipeSpec(
+                startX = w * 0.50f,
+                startY = h * 0.76f,
+                endX = w * 0.50f,
+                endY = h * 0.24f,
+                durationMs = clampedDuration
+            )
+            "down" -> SwipeSpec(
+                startX = w * 0.50f,
+                startY = h * 0.28f,
+                endX = w * 0.50f,
+                endY = h * 0.78f,
+                durationMs = clampedDuration
+            )
+            "notifications", "quick_settings", "shade" -> SwipeSpec(
+                startX = w * 0.50f,
+                startY = h * 0.02f,
+                endX = w * 0.50f,
+                endY = h * 0.58f,
+                durationMs = clampedDuration
+            )
+            "left" -> SwipeSpec(
+                startX = w * 0.82f,
+                startY = h * 0.50f,
+                endX = w * 0.18f,
+                endY = h * 0.50f,
+                durationMs = clampedDuration
+            )
+            "right" -> SwipeSpec(
+                startX = w * 0.18f,
+                startY = h * 0.50f,
+                endX = w * 0.82f,
+                endY = h * 0.50f,
+                durationMs = clampedDuration
+            )
+            else -> null
+        }
+    }
+}
 
 /**
  * Android AccessibilityService-backed implementation of [ActionPerformer].
@@ -277,17 +347,18 @@ class AccessibilityActionPerformer(
         val trimmed = packageName.trim()
         val actionName = "OPEN_APP($trimmed)"
         if (trimmed.isEmpty()) {
-            return fail(actionName, "Package name cannot be blank.")
+            return fail(actionName, "Package or app name cannot be blank.")
         }
 
         val pm = appContext.packageManager
-        val launchIntent = pm.getLaunchIntentForPackage(trimmed)
+        val resolvedPackage = resolvePackageOrDisplayName(pm, trimmed)
+        val launchIntent = pm.getLaunchIntentForPackage(resolvedPackage)
         if (launchIntent == null) {
-            val installed = isPackageInstalled(pm, trimmed)
+            val installed = isPackageInstalled(pm, resolvedPackage)
             val reason = if (installed) {
-                "Package '$trimmed' is installed, but has no MAIN/LAUNCHER activity."
+                "Package '$resolvedPackage' is installed, but has no MAIN/LAUNCHER activity."
             } else {
-                "Package '$trimmed' was not found or has no launcher activity visible to PetAgent."
+                "App '$trimmed' was not found or has no launcher activity visible to PetAgent."
             }
             return fail(actionName, reason)
         }
@@ -299,14 +370,222 @@ class AccessibilityActionPerformer(
         val starter: Context = serviceProvider() ?: appContext
         return try {
             starter.startActivity(launchIntent)
-            succeed(actionName, "Launched '$trimmed'.")
+            succeed(actionName, "Launched '$resolvedPackage'.")
         } catch (e: ActivityNotFoundException) {
-            fail(actionName, "No activity found to handle launch intent for '$trimmed': ${e.message}")
+            fail(actionName, "No activity found to handle launch intent for '$resolvedPackage': ${e.message}")
         } catch (se: SecurityException) {
-            fail(actionName, "Security policy blocked launching '$trimmed': ${se.message}")
+            fail(actionName, "Security policy blocked launching '$resolvedPackage': ${se.message}")
         } catch (e: Exception) {
-            fail(actionName, "Failed to launch '$trimmed': ${e.message}")
+            fail(actionName, "Failed to launch '$resolvedPackage': ${e.message}")
         }
+    }
+
+    override suspend fun openSettingsPanel(settingKey: String): ActionResult {
+        val key = settingKey.trim().lowercase()
+        val actionName = "OPEN_SETTINGS($key)"
+        val intentAction = when (key) {
+            "wifi", "wi-fi" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                Settings.Panel.ACTION_WIFI
+            } else {
+                Settings.ACTION_WIFI_SETTINGS
+            }
+            "internet", "mobile_data", "data" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                Settings.Panel.ACTION_INTERNET_CONNECTIVITY
+            } else {
+                Settings.ACTION_WIRELESS_SETTINGS
+            }
+            "bluetooth", "bt" -> Settings.ACTION_BLUETOOTH_SETTINGS
+            "volume", "sound", "audio" -> Settings.ACTION_SOUND_SETTINGS
+            "display", "brightness", "screen" -> Settings.ACTION_DISPLAY_SETTINGS
+            "battery", "power" -> Intent.ACTION_POWER_USAGE_SUMMARY
+            "apps", "applications" -> Settings.ACTION_APPLICATION_SETTINGS
+            else -> Settings.ACTION_SETTINGS
+        }
+
+        val intent = Intent(intentAction).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val starter: Context = serviceProvider() ?: appContext
+        return try {
+            starter.startActivity(intent)
+            succeed(actionName, "Opened system settings panel for '$key'.")
+        } catch (e: Exception) {
+            // Fallback to general Settings if a vendor custom ROM lacks a specific panel.
+            runCatching {
+                starter.startActivity(
+                    Intent(Settings.ACTION_SETTINGS).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                )
+            }
+            fail(actionName, "Direct panel '$key' unavailable (${e.message}); opened general Settings instead.")
+        }
+    }
+
+    override suspend fun screenDimensions(): Pair<Int, Int> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val wm = appContext.getSystemService(WindowManager::class.java)
+            val bounds = runCatching { wm?.currentWindowMetrics?.bounds }.getOrNull()
+            if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                return bounds.width() to bounds.height()
+            }
+        }
+        val metrics = appContext.resources.displayMetrics
+        return metrics.widthPixels.coerceAtLeast(320) to metrics.heightPixels.coerceAtLeast(480)
+    }
+
+    override suspend fun tapPercent(xPercent: Float, yPercent: Float): ActionResult {
+        if (!xPercent.isFinite() || !yPercent.isFinite()) {
+            return fail("TAP_PERCENT", "Invalid percentage coordinates.")
+        }
+        val (w, h) = screenDimensions()
+        val x = ScreenGestureGeometry.percentToPx(xPercent, w)
+        val y = ScreenGestureGeometry.percentToPx(yPercent, h)
+        return tapAt(x, y)
+    }
+
+    override suspend fun swipeDirection(direction: String, durationMs: Long): ActionResult {
+        val (w, h) = screenDimensions()
+        val spec = ScreenGestureGeometry.swipeSpecForDirection(direction, w, h, durationMs)
+            ?: return fail(
+                "SWIPE($direction)",
+                "Unsupported swipe direction '$direction'. Use up, down, left, right, app_drawer, or notifications."
+            )
+        return swipe(spec.startX, spec.startY, spec.endX, spec.endY, spec.durationMs)
+    }
+
+    override suspend fun swipePercent(
+        startXPercent: Float,
+        startYPercent: Float,
+        endXPercent: Float,
+        endYPercent: Float,
+        durationMs: Long
+    ): ActionResult {
+        if (!startXPercent.isFinite() || !startYPercent.isFinite() ||
+            !endXPercent.isFinite() || !endYPercent.isFinite()
+        ) {
+            return fail("SWIPE_PERCENT", "Invalid percentage swipe coordinates.")
+        }
+        val (w, h) = screenDimensions()
+        return swipe(
+            startX = ScreenGestureGeometry.percentToPx(startXPercent, w),
+            startY = ScreenGestureGeometry.percentToPx(startYPercent, h),
+            endX = ScreenGestureGeometry.percentToPx(endXPercent, w),
+            endY = ScreenGestureGeometry.percentToPx(endYPercent, h),
+            durationMs = durationMs
+        )
+    }
+
+    override suspend fun adjustVolume(
+        direction: String,
+        percent: Int?,
+        stream: String,
+        steps: Int
+    ): ActionResult {
+        val actionName = "ADJUST_VOLUME($direction)"
+        val am = appContext.getSystemService(AudioManager::class.java)
+            ?: return fail(actionName, "AudioManager service unavailable.")
+
+        val dirNorm = direction.trim().lowercase()
+        val streamNorm = stream.trim().lowercase()
+        val targets: List<Pair<Int, String>> = when (streamNorm) {
+            "media", "music" -> listOf(AudioManager.STREAM_MUSIC to "media")
+            "call", "voice", "pet" -> listOf(AudioManager.STREAM_VOICE_CALL to "voice")
+            "ring", "ringer" -> listOf(AudioManager.STREAM_RING to "ring")
+            "alarm" -> listOf(AudioManager.STREAM_ALARM to "alarm")
+            "notification", "notif" -> listOf(AudioManager.STREAM_NOTIFICATION to "notification")
+            "all" -> listOf(AudioManager.STREAM_MUSIC to "media", AudioManager.STREAM_VOICE_CALL to "voice")
+            else -> {
+                if (am.mode == AudioManager.MODE_IN_COMMUNICATION && !am.isMusicActive) {
+                    listOf(AudioManager.STREAM_VOICE_CALL to "voice", AudioManager.STREAM_MUSIC to "media")
+                } else {
+                    listOf(AudioManager.STREAM_MUSIC to "media")
+                }
+            }
+        }
+
+        val stepCount = steps.coerceIn(1, 10)
+        val summaries = mutableListOf<String>()
+        var anyChanged = false
+
+        try {
+            targets.forEachIndexed { idx, (streamId, label) ->
+                val minVol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    runCatching { am.getStreamMinVolume(streamId) }.getOrDefault(0)
+                } else {
+                    0
+                }
+                val maxVol = am.getStreamMaxVolume(streamId).coerceAtLeast(minVol + 1)
+                val currentVol = am.getStreamVolume(streamId)
+                val span = (maxVol - minVol).coerceAtLeast(1)
+
+                val targetVol = when (dirNorm) {
+                    "set" -> {
+                        val p = (percent ?: 50).coerceIn(0, 100)
+                        minVol + ((span * p) / 100f).roundToInt()
+                    }
+                    "up", "increase", "raise", "louder", "higher" -> {
+                        val delta = if (percent != null) {
+                            ((span * percent.coerceIn(1, 100)) / 100f).roundToInt().coerceAtLeast(1)
+                        } else {
+                            stepCount
+                        }
+                        (currentVol + delta).coerceAtMost(maxVol)
+                    }
+                    "down", "decrease", "lower", "reduce", "quieter" -> {
+                        val delta = if (percent != null) {
+                            ((span * percent.coerceIn(1, 100)) / 100f).roundToInt().coerceAtLeast(1)
+                        } else {
+                            stepCount
+                        }
+                        (currentVol - delta).coerceAtLeast(minVol)
+                    }
+                    "mute", "silent" -> minVol
+                    "unmute" -> maxOf(currentVol, minVol + (span * 0.4f).roundToInt())
+                    else -> return fail(
+                        actionName,
+                        "Unknown volume direction '$direction'. Use up, down, set, mute, or unmute."
+                    )
+                }
+
+                val flag = if (idx == 0) AudioManager.FLAG_SHOW_UI else 0
+                am.setStreamVolume(streamId, targetVol, flag)
+                val beforePct = (((currentVol - minVol).toFloat() / span) * 100f).roundToInt()
+                val afterPct = (((targetVol - minVol).toFloat() / span) * 100f).roundToInt()
+                summaries.add("$label $beforePct%->$afterPct%")
+                anyChanged = true
+            }
+        } catch (se: SecurityException) {
+            return fail(
+                actionName,
+                "System blocked changing '$streamNorm' volume (Do Not Disturb restriction): ${se.message}"
+            )
+        } catch (e: Exception) {
+            return fail(actionName, "Volume adjustment failed: ${e.message}")
+        }
+
+        return if (anyChanged) {
+            succeed(actionName, "Volume adjusted (${summaries.joinToString(", ")}).")
+        } else {
+            fail(actionName, "No volume stream adjusted.")
+        }
+    }
+
+    private fun resolvePackageOrDisplayName(pm: PackageManager, input: String): String {
+        if (input.contains('.') && !input.contains(' ')) return input
+        val queryIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val candidates = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(queryIntent, PackageManager.ResolveInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(queryIntent, 0)
+        }
+        val lower = input.lowercase()
+        val exact = candidates.firstOrNull {
+            it.loadLabel(pm).toString().trim().equals(input, ignoreCase = true)
+        }
+        val partial = exact ?: candidates.firstOrNull {
+            it.loadLabel(pm).toString().trim().lowercase().contains(lower)
+        }
+        return partial?.activityInfo?.packageName ?: input
     }
 
     private fun isPackageInstalled(pm: PackageManager, packageName: String): Boolean {

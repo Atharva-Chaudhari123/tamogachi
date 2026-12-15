@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -12,6 +13,7 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
 import android.util.Base64
 import androidx.core.content.ContextCompat
 import com.example.tamogachi.agent.util.PetLogger
@@ -51,6 +53,27 @@ object PcmAudioMath {
         val rms = sqrt(sumSq / sampleCount.toDouble())
         return (rms / Short.MAX_VALUE.toDouble()).toFloat().coerceIn(0f, 1f)
     }
+
+    fun chunkDurationMs(byteCount: Int, sampleRateHz: Int): Long {
+        if (byteCount <= 0 || sampleRateHz <= 0) return 0L
+        return (byteCount / 2L * 1000L) / sampleRateHz.toLong()
+    }
+
+    fun isSpeakerEchoGateActive(
+        nowMs: Long,
+        speakerGateUntilMs: Long,
+        hasExternalHeadset: Boolean
+    ): Boolean = !hasExternalHeadset && nowMs < speakerGateUntilMs
+
+    /**
+     * Unplayed frames remaining inside an AudioTrack given total written PCM frames
+     * and `playbackHeadPosition` (unsigned 32-bit frame counter).
+     */
+    fun remainingFrames(totalWrittenFrames: Long, playbackHeadFrames: Long): Long {
+        if (totalWrittenFrames <= 0L) return 0L
+        val played = playbackHeadFrames and 0xFFFFFFFFL
+        return (totalWrittenFrames - played).coerceAtLeast(0L)
+    }
 }
 
 /**
@@ -58,13 +81,15 @@ object PcmAudioMath {
  * - Captures microphone input as 16 kHz, 16-bit mono little-endian PCM using
  *   `VOICE_COMMUNICATION` + [AcousticEchoCanceler] (+ [NoiseSuppressor] when available).
  * - Streams incoming 24 kHz mono little-endian PCM chunks immediately through [AudioTrack]
- *   routed for voice communication (`USAGE_VOICE_COMMUNICATION`).
- * - Supports instant barge-in flushing via [flushPlaybackForBargeIn] and end-of-user-speech
- *   chirp detection.
+ *   routed to the built-in speaker (or connected headset).
+ * - Automatically gates mic capture while playing through the built-in loudspeaker (+ echo tail)
+ *   so speaker playback never feeds back into Gemini Live as user speech; full-duplex stays
+ *   active when headphones/Bluetooth are connected, and tapping to interrupt clears the gate immediately.
  */
 class LiveAudioEngine(
     private val appContext: Context,
     private val onCapturedAudioChunkBase64: (base64Pcm: String, rms: Float) -> Unit,
+    private val onCaptureGated: () -> Unit = {},
     private val onUserSpeechEndedLocal: () -> Unit,
     private val onSpeakingStateChanged: (speaking: Boolean, level: Float) -> Unit,
     private val onAudioError: (String) -> Unit
@@ -95,8 +120,13 @@ class LiveAudioEngine(
     private val isMicMuted = AtomicBoolean(false)
     private val playbackGeneration = AtomicLong(0L)
     private val pendingPlaybackChunks = AtomicInteger(0)
+    private val totalOutputFramesWritten = AtomicLong(0L)
+    private val speakerGateUntilMs = AtomicLong(0L)
     private var savedAudioMode: Int? = null
     private var savedSpeakerphone: Boolean? = null
+
+    @Volatile
+    private var externalHeadsetCached = false
 
     private class QueuedAudio(
         val generation: Long,
@@ -116,6 +146,19 @@ class LiveAudioEngine(
     }
 
     fun isMicMuted(): Boolean = isMicMuted.get()
+
+    /**
+     * Prevents short local UI chirps played over the loudspeaker from triggering Gemini VAD.
+     */
+    fun notifyLocalSoundPlayed(durationMs: Long) {
+        if (hasExternalHeadsetConnected()) return
+        bumpSpeakerGate(durationMs + LOCAL_SFX_TAIL_GUARD_MS)
+    }
+
+    private fun bumpSpeakerGate(holdDurationMs: Long) {
+        val target = System.currentTimeMillis() + holdDurationMs.coerceAtLeast(0L)
+        speakerGateUntilMs.updateAndGet { prev -> maxOf(prev, target) }
+    }
 
     /**
      * Starts both the 16 kHz mic capture loop and the 24 kHz streaming playback worker.
@@ -228,6 +271,23 @@ class LiveAudioEngine(
                         continue
                     }
 
+                    val nowMs = System.currentTimeMillis()
+                    if (frameCounter % 25L == 0L) {
+                        externalHeadsetCached = hasExternalHeadsetConnected()
+                    }
+                    if (!externalHeadsetCached) {
+                        val remainingMs = remainingTrackBufferMs()
+                        if (pendingPlaybackChunks.get() > 0 || remainingMs > 0L) {
+                            bumpSpeakerGate(remainingMs + ECHO_TAIL_GUARD_MS)
+                        }
+                    }
+                    if (PcmAudioMath.isSpeakerEchoGateActive(nowMs, speakerGateUntilMs.get(), externalHeadsetCached)) {
+                        speechActive = false
+                        silenceFrames = 0
+                        onCaptureGated()
+                        continue
+                    }
+
                     val rms = PcmAudioMath.computeRmsNormalized(buffer, read)
                     if (rms > maxWindowRms) maxWindowRms = rms
                     frameCounter++
@@ -280,7 +340,7 @@ class LiveAudioEngine(
         val bufferSize = maxOf(minBuf * 2, OUTPUT_SAMPLE_RATE_HZ / 5 * 2) // >= 200ms buffer
 
         val track = try {
-            val builder = AudioTrack.Builder()
+            AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -296,12 +356,7 @@ class LiveAudioEngine(
                 )
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .setBufferSizeInBytes(bufferSize)
-
-            val captureSession = audioRecord?.audioSessionId ?: 0
-            if (captureSession > 0) {
-                builder.setSessionId(captureSession)
-            }
-            builder.build()
+                .build()
         } catch (e: Exception) {
             onAudioError("Voice playback initialization failed: ${e.message}")
             return
@@ -313,6 +368,8 @@ class LiveAudioEngine(
             return
         }
 
+        routeTrackToSpeakerIfNoHeadset(track)
+        totalOutputFramesWritten.set(0L)
         track.play()
         audioTrack = track
         playbackQueue = Channel(Channel.UNLIMITED)
@@ -327,6 +384,10 @@ class LiveAudioEngine(
                     if (item.pcm.isEmpty()) continue
 
                     idleTailJob?.cancel()
+                    externalHeadsetCached = hasExternalHeadsetConnected()
+                    val chunkMs = PcmAudioMath.chunkDurationMs(item.pcm.size, OUTPUT_SAMPLE_RATE_HZ)
+                    bumpSpeakerGate(remainingTrackBufferMs() + chunkMs + ECHO_TAIL_GUARD_MS)
+
                     val level = PcmAudioMath.computeRmsNormalized(item.pcm)
                     onSpeakingStateChanged(true, level)
 
@@ -341,7 +402,10 @@ class LiveAudioEngine(
                         )
                         if (res <= 0) break
                         written += res
+                        totalOutputFramesWritten.addAndGet((res / 2).toLong())
                     }
+                    // Hold gate for any unplayed frames still buffered inside AudioTrack + room echo + AudioRecord buffer.
+                    bumpSpeakerGate(remainingTrackBufferMs() + ECHO_TAIL_GUARD_MS)
                     scheduleIdleTailCheck(item.generation)
                 }
             } catch (_: CancellationException) {
@@ -350,6 +414,7 @@ class LiveAudioEngine(
                 PetLogger.e("LiveAudioEngine playback error", e)
             } finally {
                 pendingPlaybackChunks.set(0)
+                totalOutputFramesWritten.set(0L)
                 onSpeakingStateChanged(false, 0f)
                 runCatching {
                     track.pause()
@@ -376,6 +441,9 @@ class LiveAudioEngine(
             return
         }
         if (decoded.isEmpty()) return
+        externalHeadsetCached = hasExternalHeadsetConnected()
+        val chunkMs = PcmAudioMath.chunkDurationMs(decoded.size, OUTPUT_SAMPLE_RATE_HZ)
+        bumpSpeakerGate(remainingTrackBufferMs() + chunkMs + ECHO_TAIL_GUARD_MS)
         val gen = playbackGeneration.get()
         pendingPlaybackChunks.incrementAndGet()
         if (!playbackQueue.trySend(QueuedAudio(gen, decoded)).isSuccess) {
@@ -384,10 +452,12 @@ class LiveAudioEngine(
     }
 
     /**
-     * Called on `serverContent.interrupted` (user barge-in) to stop and flush audio immediately.
+     * Called on `serverContent.interrupted` or manual tap-to-interrupt to stop audio and reopen the mic immediately.
      */
     fun flushPlaybackForBargeIn() {
         val nextGen = playbackGeneration.incrementAndGet()
+        speakerGateUntilMs.set(0L)
+        totalOutputFramesWritten.set(0L)
         idleTailJob?.cancel()
         drainQueue()
         val track = audioTrack
@@ -408,6 +478,8 @@ class LiveAudioEngine(
 
     fun stopAll() {
         playbackGeneration.incrementAndGet()
+        speakerGateUntilMs.set(0L)
+        totalOutputFramesWritten.set(0L)
         isCapturing.set(false)
         idleTailJob?.cancel()
         recordJob?.cancel()
@@ -420,11 +492,26 @@ class LiveAudioEngine(
         restoreCommunicationAudioMode()
     }
 
+    private fun remainingTrackBufferMs(): Long {
+        val track = audioTrack ?: return 0L
+        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) return 0L
+        val playedFrames = runCatching { track.playbackHeadPosition.toLong() }.getOrNull() ?: return 0L
+        val remaining = PcmAudioMath.remainingFrames(totalOutputFramesWritten.get(), playedFrames)
+        return (remaining * 1000L) / OUTPUT_SAMPLE_RATE_HZ.toLong()
+    }
+
     private fun scheduleIdleTailCheck(gen: Long) {
         idleTailJob?.cancel()
         idleTailJob = scope.launch {
-            delay(280.milliseconds)
+            // Wait until AudioTrack actually finishes draining queued output frames.
+            var checks = 0
+            while (checks < 30 && playbackGeneration.get() == gen) {
+                if (pendingPlaybackChunks.get() == 0 && remainingTrackBufferMs() <= 20L) break
+                delay(90.milliseconds)
+                checks++
+            }
             if (playbackGeneration.get() == gen && pendingPlaybackChunks.get() == 0) {
+                delay(180.milliseconds)
                 onSpeakingStateChanged(false, 0f)
             }
         }
@@ -468,6 +555,34 @@ class LiveAudioEngine(
         noiseSuppressor = null
     }
 
+    private fun hasExternalHeadsetConnected(): Boolean {
+        val am = audioManager ?: return false
+        val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull()
+            ?: return false
+        return outputs.any { dev ->
+            dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                dev.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+        }
+    }
+
+    private fun routeTrackToSpeakerIfNoHeadset(track: AudioTrack) {
+        if (hasExternalHeadsetConnected()) return
+        val am = audioManager ?: return
+        val speaker = runCatching {
+            am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+        }.getOrNull() ?: return
+        runCatching {
+            track.preferredDevice = speaker
+            PetLogger.d("AudioTrack preferred output set to BUILTIN_SPEAKER.")
+        }
+    }
+
     private fun enterCommunicationAudioMode() {
         val am = audioManager ?: return
         runCatching {
@@ -477,21 +592,33 @@ class LiveAudioEngine(
             if (am.mode != AudioManager.MODE_IN_COMMUNICATION) {
                 am.mode = AudioManager.MODE_IN_COMMUNICATION
             }
-            @Suppress("DEPRECATION")
-            if (!am.isBluetoothScoOn && !am.isWiredHeadsetOn) {
+            if (!hasExternalHeadsetConnected()) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val speaker = am.availableCommunicationDevices
+                        .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    if (speaker != null) {
+                        val setOk = am.setCommunicationDevice(speaker)
+                        PetLogger.d("AudioManager.setCommunicationDevice(BUILTIN_SPEAKER) -> $setOk")
+                    }
+                }
                 if (savedSpeakerphone == null) {
+                    @Suppress("DEPRECATION")
                     savedSpeakerphone = am.isSpeakerphoneOn
                 }
+                @Suppress("DEPRECATION")
                 am.isSpeakerphoneOn = true
             }
         }.onFailure { e ->
-            PetLogger.w("Could not switch AudioManager to MODE_IN_COMMUNICATION: ${e.message}")
+            PetLogger.w("Could not route communication audio to speaker: ${e.message}")
         }
     }
 
     private fun restoreCommunicationAudioMode() {
         val am = audioManager ?: return
         runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
+            }
             savedSpeakerphone?.let { prev ->
                 @Suppress("DEPRECATION")
                 am.isSpeakerphoneOn = prev
@@ -510,5 +637,7 @@ class LiveAudioEngine(
         const val INPUT_CHUNK_SAMPLES = 640 // 40ms @ 16kHz -> 1280 bytes PCM
         private const val SPEECH_ENERGY_THRESHOLD = 0.015f
         private const val SPEECH_END_SILENCE_FRAMES = 14 // ~560ms silence after speech
+        private const val ECHO_TAIL_GUARD_MS = 950L
+        private const val LOCAL_SFX_TAIL_GUARD_MS = 550L
     }
 }

@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -89,7 +90,9 @@ import java.util.Locale
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PetAgentConsoleScreen(
-    requestMicTrigger: Int = 0
+    requestMicTrigger: Int = 0,
+    requestScreenShareTrigger: Int = 0,
+    onPermissionPromptFinished: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -99,6 +102,7 @@ fun PetAgentConsoleScreen(
     val loopState by AgentRuntime.loopState.collectAsState()
     val savedRuns by AgentRuntime.savedRuns.collectAsState()
     val isOverlayVisible by AgentRuntime.isOverlayVisible.collectAsState()
+    val isBlindsActive by AgentRuntime.isBlindsActive.collectAsState()
     val petStats by AgentRuntime.petStats.collectAsState()
     val voiceState by AgentRuntime.voiceState.collectAsState()
 
@@ -125,11 +129,45 @@ fun PetAgentConsoleScreen(
     ) { granted ->
         hasMicPermission = granted
         AgentRuntime.onMicPermissionResult(context, granted)
+        onPermissionPromptFinished()
+    }
+
+    fun requestNotificationsIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    val screenShareLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        AgentRuntime.onScreenSharePermissionResult(context, result.resultCode, result.data)
+        onPermissionPromptFinished()
+    }
+
+    fun launchScreenShareConsent() {
+        val mgr = context.getSystemService(MediaProjectionManager::class.java)
+        if (mgr != null) {
+            requestNotificationsIfNeeded()
+            screenShareLauncher.launch(mgr.createScreenCaptureIntent())
+        }
     }
 
     LaunchedEffect(requestMicTrigger) {
         if (requestMicTrigger > 0) {
             micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    LaunchedEffect(requestScreenShareTrigger) {
+        if (requestScreenShareTrigger > 0) {
+            launchScreenShareConsent()
         }
     }
 
@@ -178,18 +216,6 @@ fun PetAgentConsoleScreen(
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                 )
-            }
-        }
-    }
-
-    fun requestNotificationsIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
     }
@@ -294,6 +320,7 @@ fun PetAgentConsoleScreen(
                 petStats = petStats,
                 hasOverlayPermission = hasOverlayPermission,
                 isOverlayVisible = isOverlayVisible,
+                isBlindsActive = isBlindsActive,
                 hasMicPermission = micReady,
                 onGrantOverlay = ::openOverlayPermissionSettings,
                 onToggleOverlay = { enabled ->
@@ -302,6 +329,14 @@ fun PetAgentConsoleScreen(
                         AgentRuntime.showOverlay(context)
                     } else {
                         AgentRuntime.hideOverlay(context)
+                    }
+                },
+                onToggleBlinds = {
+                    if (isBlindsActive) {
+                        AgentRuntime.exitBlindsMode(context)
+                    } else {
+                        requestNotificationsIfNeeded()
+                        AgentRuntime.enterBlindsMode(context)
                     }
                 },
                 onPetTap = {
@@ -315,6 +350,13 @@ fun PetAgentConsoleScreen(
                 },
                 onToggleMute = { AgentRuntime.toggleLiveMicMute() },
                 onStopLive = { AgentRuntime.stopLiveVoice(context) },
+                onToggleScreenShare = {
+                    if (voiceState.isScreenSharing) {
+                        AgentRuntime.stopScreenShare(context)
+                    } else if (!AgentRuntime.tryStartAccessibilityScreenShare(context)) {
+                        launchScreenShareConsent()
+                    }
+                },
                 onInterrupt = { AgentRuntime.stopSpeaking() },
                 onCancelPendingTask = { AgentRuntime.cancelPendingSpokenTask() }
             )
@@ -529,14 +571,17 @@ private fun CompanionHeroCard(
     petStats: PetStats,
     hasOverlayPermission: Boolean,
     isOverlayVisible: Boolean,
+    isBlindsActive: Boolean,
     hasMicPermission: Boolean,
     onGrantOverlay: () -> Unit,
     onToggleOverlay: (Boolean) -> Unit,
+    onToggleBlinds: () -> Unit,
     onPetTap: () -> Unit,
     onRequestMic: () -> Unit,
     onStartLive: () -> Unit,
     onToggleMute: () -> Unit,
     onStopLive: () -> Unit,
+    onToggleScreenShare: () -> Unit,
     onInterrupt: () -> Unit,
     onCancelPendingTask: () -> Unit
 ) {
@@ -802,6 +847,76 @@ private fun CompanionHeroCard(
                                 text = if (connecting) "Connecting... (Tap to Cancel)" else "Talk to Pet (Gemini Live)",
                                 fontWeight = FontWeight.SemiBold
                             )
+                        }
+                    }
+                }
+            }
+
+            // Unobtrusive Live Screen Share toggle (available during or for Live session)
+            if (hasMicPermission) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = when {
+                                voiceState.screenSharePausedReason != null ->
+                                    voiceState.screenSharePausedReason
+                                voiceState.isScreenSharing ->
+                                    "Live Vision active (~1 FPS adaptive screen share)"
+                                voiceState.isLiveSessionActive ->
+                                    "Share screen so Pet can see and act faster"
+                                else ->
+                                    "Live Vision screen share (pairs with Gemini Live)"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (voiceState.screenSharePausedReason != null) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                    if (voiceState.isScreenSharing) {
+                        OutlinedButton(onClick = onToggleScreenShare) {
+                            Text("Stop Share")
+                        }
+                    } else {
+                        FilledTonalButton(
+                            onClick = onToggleScreenShare,
+                            enabled = voiceState.isLiveSessionActive
+                        ) {
+                            Text("Share Screen")
+                        }
+                    }
+                }
+            }
+
+            if (hasOverlayPermission) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isBlindsActive) {
+                            "Desk Blinds active (tap screen for Alexa Live)"
+                        } else {
+                            "Desk Blinds mode (black OLED showpiece face)"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (isBlindsActive) {
+                        OutlinedButton(onClick = onToggleBlinds) {
+                            Text("Bubble Mode")
+                        }
+                    } else {
+                        FilledTonalButton(onClick = onToggleBlinds) {
+                            Text("Put Blinds")
                         }
                     }
                 }

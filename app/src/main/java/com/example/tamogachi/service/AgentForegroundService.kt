@@ -47,10 +47,11 @@ class AgentForegroundService : Service() {
                     detail = "Standby mode — tap character to talk or run a goal.",
                     isTaskRunning = AgentRuntime.loopState.value.isRunning,
                     isOverlayShown = true,
-                    isLiveVoiceActive = AgentRuntime.voiceState.value.isLiveSessionActive
+                    isLiveVoiceActive = AgentRuntime.voiceState.value.isLiveSessionActive,
+                    isScreenSharing = AgentRuntime.voiceState.value.isScreenSharing
                 )
                 val shown = AgentRuntime.showOverlayInternal()
-                if (!shown && !AgentRuntime.loopState.value.isRunning && !AgentRuntime.voiceState.value.isLiveSessionActive) {
+                if (!shown && shouldStopServiceWhenIdle()) {
                     stopForegroundAndSelf()
                 } else {
                     refreshNotificationForCurrentState()
@@ -60,7 +61,7 @@ class AgentForegroundService : Service() {
 
             ACTION_HIDE_OVERLAY -> {
                 AgentRuntime.hideOverlayInternal()
-                if (!AgentRuntime.loopState.value.isRunning && !AgentRuntime.voiceState.value.isLiveSessionActive) {
+                if (shouldStopServiceWhenIdle()) {
                     stopForegroundAndSelf()
                 } else {
                     refreshNotificationForCurrentState()
@@ -74,7 +75,8 @@ class AgentForegroundService : Service() {
                     detail = "Connecting Gemini Live voice companion...",
                     isTaskRunning = AgentRuntime.loopState.value.isRunning,
                     isOverlayShown = AgentRuntime.isOverlayVisible.value,
-                    isLiveVoiceActive = true
+                    isLiveVoiceActive = true,
+                    isScreenSharing = AgentRuntime.voiceState.value.isScreenSharing
                 )
                 AgentRuntime.startLiveVoiceInsideService()
                 return START_NOT_STICKY
@@ -82,7 +84,50 @@ class AgentForegroundService : Service() {
 
             ACTION_STOP_LIVE_VOICE -> {
                 AgentRuntime.stopLiveVoiceInternal()
-                if (!AgentRuntime.loopState.value.isRunning && !AgentRuntime.isOverlayVisible.value) {
+                if (shouldStopServiceWhenIdle()) {
+                    stopForegroundAndSelf()
+                } else {
+                    refreshNotificationForCurrentState()
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_START_SCREEN_SHARE -> {
+                val resultCode = intent.getIntExtra(EXTRA_PROJECTION_RESULT_CODE, Int.MIN_VALUE)
+                val dataIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(EXTRA_PROJECTION_DATA, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(EXTRA_PROJECTION_DATA)
+                }
+                if (resultCode == Int.MIN_VALUE || dataIntent == null) {
+                    if (shouldStopServiceWhenIdle()) {
+                        stopForegroundAndSelf()
+                    }
+                    return START_NOT_STICKY
+                }
+                // Android 14+ requires startForeground with FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                // BEFORE MediaProjectionManager.getMediaProjection() is invoked.
+                promoteToForeground(
+                    title = "PetAgent Live + Screen Share",
+                    detail = "Streaming live screen context to Gemini Live.",
+                    isTaskRunning = AgentRuntime.loopState.value.isRunning,
+                    isOverlayShown = AgentRuntime.isOverlayVisible.value,
+                    isLiveVoiceActive = AgentRuntime.voiceState.value.isLiveSessionActive,
+                    isScreenSharing = true
+                )
+                val started = AgentRuntime.startScreenShareInsideService(resultCode, dataIntent)
+                if (!started && shouldStopServiceWhenIdle()) {
+                    stopForegroundAndSelf()
+                } else {
+                    refreshNotificationForCurrentState()
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_STOP_SCREEN_SHARE -> {
+                AgentRuntime.stopScreenShareInternal()
+                if (shouldStopServiceWhenIdle()) {
                     stopForegroundAndSelf()
                 } else {
                     refreshNotificationForCurrentState()
@@ -93,7 +138,7 @@ class AgentForegroundService : Service() {
             ACTION_STOP -> {
                 PetLogger.d("AgentForegroundService received ACTION_STOP")
                 AgentRuntime.onForegroundStopRequested("Stopped from notification.")
-                if (AgentRuntime.isOverlayVisible.value || AgentRuntime.voiceState.value.isLiveSessionActive) {
+                if (!shouldStopServiceWhenIdle()) {
                     refreshNotificationForCurrentState()
                 } else {
                     stopForegroundAndSelf()
@@ -104,7 +149,7 @@ class AgentForegroundService : Service() {
             ACTION_START -> {
                 val goal = intent.getStringExtra(EXTRA_GOAL).orEmpty().trim()
                 if (goal.isEmpty()) {
-                    if (!AgentRuntime.isOverlayVisible.value && !AgentRuntime.voiceState.value.isLiveSessionActive) {
+                    if (shouldStopServiceWhenIdle()) {
                         stopForegroundAndSelf()
                     }
                     return START_NOT_STICKY
@@ -114,17 +159,15 @@ class AgentForegroundService : Service() {
                     detail = "Goal: $goal",
                     isTaskRunning = true,
                     isOverlayShown = AgentRuntime.isOverlayVisible.value,
-                    isLiveVoiceActive = AgentRuntime.voiceState.value.isLiveSessionActive
+                    isLiveVoiceActive = AgentRuntime.voiceState.value.isLiveSessionActive,
+                    isScreenSharing = AgentRuntime.voiceState.value.isScreenSharing
                 )
                 AgentRuntime.runGoalInsideService(goal)
                 return START_NOT_STICKY
             }
 
             else -> {
-                if (!AgentRuntime.isOverlayVisible.value &&
-                    !AgentRuntime.loopState.value.isRunning &&
-                    !AgentRuntime.voiceState.value.isLiveSessionActive
-                ) {
+                if (shouldStopServiceWhenIdle()) {
                     stopForegroundAndSelf()
                 }
                 return START_NOT_STICKY
@@ -152,13 +195,20 @@ class AgentForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun shouldStopServiceWhenIdle(): Boolean =
+        !AgentRuntime.isOverlayVisible.value &&
+            !AgentRuntime.loopState.value.isRunning &&
+            !AgentRuntime.voiceState.value.isLiveSessionActive &&
+            !AgentRuntime.voiceState.value.isScreenSharing
+
     fun updateNotification(title: String, detail: String) {
         val notification = buildNotification(
             title = title,
             detail = detail,
             isTaskRunning = AgentRuntime.loopState.value.isRunning,
             isOverlayShown = AgentRuntime.isOverlayVisible.value,
-            isLiveVoiceActive = AgentRuntime.voiceState.value.isLiveSessionActive
+            isLiveVoiceActive = AgentRuntime.voiceState.value.isLiveSessionActive,
+            isScreenSharing = AgentRuntime.voiceState.value.isScreenSharing
         )
         runCatching { notificationManager.notify(NOTIFICATION_ID, notification) }
     }
@@ -167,17 +217,22 @@ class AgentForegroundService : Service() {
         val running = AgentRuntime.loopState.value.isRunning
         val overlayShown = AgentRuntime.isOverlayVisible.value
         val liveActive = AgentRuntime.voiceState.value.isLiveSessionActive
-        if (!running && !overlayShown && !liveActive) {
+        val screenSharing = AgentRuntime.voiceState.value.isScreenSharing
+        if (!running && !overlayShown && !liveActive && !screenSharing) {
             stopForegroundAndSelf()
             return
         }
         val title = when {
             running -> "PetAgent running"
+            liveActive && screenSharing -> "PetAgent Live + Screen Share"
             liveActive -> "PetAgent Live (${AgentRuntime.voiceState.value.livePhase.label})"
+            screenSharing -> "PetAgent Screen Share"
             else -> "PetAgent is watching"
         }
         val detail = when {
             running -> AgentRuntime.loopState.value.statusMessage
+            screenSharing -> AgentRuntime.voiceState.value.screenSharePausedReason
+                ?: "Streaming adaptive 1 FPS view to Gemini Live."
             liveActive -> "Gemini Live voice session active."
             else -> "Standby mode — tap character to talk or give a goal."
         }
@@ -185,7 +240,7 @@ class AgentForegroundService : Service() {
     }
 
     fun onTaskLoopFinished() {
-        if (AgentRuntime.isOverlayVisible.value || AgentRuntime.voiceState.value.isLiveSessionActive) {
+        if (!shouldStopServiceWhenIdle()) {
             refreshNotificationForCurrentState()
         } else {
             stopForegroundAndSelf()
@@ -193,7 +248,7 @@ class AgentForegroundService : Service() {
     }
 
     fun onLiveSessionFinished() {
-        if (AgentRuntime.isOverlayVisible.value || AgentRuntime.loopState.value.isRunning) {
+        if (!shouldStopServiceWhenIdle()) {
             refreshNotificationForCurrentState()
         } else {
             stopForegroundAndSelf()
@@ -222,34 +277,52 @@ class AgentForegroundService : Service() {
         detail: String,
         isTaskRunning: Boolean,
         isOverlayShown: Boolean,
-        isLiveVoiceActive: Boolean
+        isLiveVoiceActive: Boolean,
+        isScreenSharing: Boolean
     ) {
-        val notification = buildNotification(title, detail, isTaskRunning, isOverlayShown, isLiveVoiceActive)
+        val notification = buildNotification(
+            title = title,
+            detail = detail,
+            isTaskRunning = isTaskRunning,
+            isOverlayShown = isOverlayShown,
+            isLiveVoiceActive = isLiveVoiceActive,
+            isScreenSharing = isScreenSharing
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val hasMic = ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
 
-            val fgsTypes = if (hasMic) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            var fgsTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            if (hasMic) {
+                fgsTypes = fgsTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            if (isScreenSharing) {
+                fgsTypes = fgsTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             }
 
             try {
                 startForeground(NOTIFICATION_ID, notification, fgsTypes)
             } catch (se: SecurityException) {
                 PetLogger.w(
-                    "startForeground with microphone type rejected (falling back to specialUse only)",
+                    "startForeground rejected full type mask ($fgsTypes); retrying fallback",
                     se
                 )
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
+                val fallbackType = if (isScreenSharing) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                } else {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                )
+                }
+                runCatching { startForeground(NOTIFICATION_ID, notification, fallbackType) }
+                    .onFailure {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                        )
+                    }
             } catch (e: Exception) {
                 PetLogger.w("startForeground failed with combined type; retrying specialUse", e)
                 startForeground(
@@ -268,7 +341,8 @@ class AgentForegroundService : Service() {
         detail: String,
         isTaskRunning: Boolean,
         isOverlayShown: Boolean,
-        isLiveVoiceActive: Boolean
+        isLiveVoiceActive: Boolean,
+        isScreenSharing: Boolean
     ): Notification {
         val openAppIntent = PendingIntent.getActivity(
             this,
@@ -298,6 +372,18 @@ class AgentForegroundService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             builder.addAction(Notification.Action.Builder(null, "STOP", stopIntent).build())
+        }
+
+        if (isScreenSharing) {
+            val stopShareIntent = PendingIntent.getService(
+                this,
+                REQ_STOP_SCREEN,
+                Intent(this, AgentForegroundService::class.java).apply {
+                    action = ACTION_STOP_SCREEN_SHARE
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(Notification.Action.Builder(null, "Stop Screen", stopShareIntent).build())
         }
 
         if (isLiveVoiceActive) {
@@ -335,7 +421,7 @@ class AgentForegroundService : Service() {
             "PetAgent Runner & Face",
             NotificationManager.IMPORTANCE_DEFAULT
         ).apply {
-            description = "Keeps the floating PetAgent face active and shows STOP / Live Voice / Hide Pet controls."
+            description = "Keeps the floating PetAgent face active and shows STOP / Live Voice / Screen Share controls."
             setShowBadge(false)
         }
         notificationManager.createNotificationChannel(channel)
@@ -348,6 +434,7 @@ class AgentForegroundService : Service() {
         private const val REQ_STOP = 101
         private const val REQ_HIDE_OVERLAY = 102
         private const val REQ_STOP_LIVE = 103
+        private const val REQ_STOP_SCREEN = 104
 
         const val ACTION_START = "com.example.tamogachi.action.START_AGENT"
         const val ACTION_STOP = "com.example.tamogachi.action.STOP_AGENT"
@@ -355,7 +442,11 @@ class AgentForegroundService : Service() {
         const val ACTION_HIDE_OVERLAY = "com.example.tamogachi.action.HIDE_OVERLAY"
         const val ACTION_START_LIVE_VOICE = "com.example.tamogachi.action.START_LIVE_VOICE"
         const val ACTION_STOP_LIVE_VOICE = "com.example.tamogachi.action.STOP_LIVE_VOICE"
+        const val ACTION_START_SCREEN_SHARE = "com.example.tamogachi.action.START_SCREEN_SHARE"
+        const val ACTION_STOP_SCREEN_SHARE = "com.example.tamogachi.action.STOP_SCREEN_SHARE"
         const val EXTRA_GOAL = "extra_goal"
+        const val EXTRA_PROJECTION_RESULT_CODE = "extra_projection_result_code"
+        const val EXTRA_PROJECTION_DATA = "extra_projection_data"
 
         private val activeInstance = AtomicReference<AgentForegroundService?>(null)
 
@@ -381,6 +472,25 @@ class AgentForegroundService : Service() {
             if (currentService != null) {
                 val intent = Intent(context, AgentForegroundService::class.java).apply {
                     action = ACTION_STOP_LIVE_VOICE
+                }
+                currentService.onStartCommand(intent, 0, 0)
+            }
+        }
+
+        fun startScreenShare(context: Context, resultCode: Int, data: Intent) {
+            val intent = Intent(context, AgentForegroundService::class.java).apply {
+                action = ACTION_START_SCREEN_SHARE
+                putExtra(EXTRA_PROJECTION_RESULT_CODE, resultCode)
+                putExtra(EXTRA_PROJECTION_DATA, data)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stopScreenShare(context: Context) {
+            val currentService = activeInstance.get()
+            if (currentService != null) {
+                val intent = Intent(context, AgentForegroundService::class.java).apply {
+                    action = ACTION_STOP_SCREEN_SHARE
                 }
                 currentService.onStartCommand(intent, 0, 0)
             }

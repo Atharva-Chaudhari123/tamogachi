@@ -184,7 +184,9 @@ object ScreenTreeBuilder {
             element.isEditable ||
             element.isScrollable ||
             element.isCheckable ||
-            element.isPassword
+            element.isPassword ||
+            element.shortType.contains("SeekBar", ignoreCase = true) ||
+            element.shortType.contains("Slider", ignoreCase = true)
 
         return hasLabel || isInteractive
     }

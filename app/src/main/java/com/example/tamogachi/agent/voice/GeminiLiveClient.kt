@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
@@ -68,6 +69,7 @@ class GeminiLiveClient(
     @Volatile
     private var setupDeferred: CompletableDeferred<LiveConnectOutcome>? = null
 
+    @Volatile
     private var inactivityJob: Job? = null
     private var reconnectJob: Job? = null
 
@@ -77,6 +79,7 @@ class GeminiLiveClient(
     private val reconnectAttempts = AtomicInteger(0)
 
     private val sentAudioChunkCount = AtomicLong(0L)
+    private val lastActivityAtMs = AtomicLong(0L)
 
     fun isReady(): Boolean = isSetupReady.get() && activeWebSocket != null
 
@@ -139,7 +142,7 @@ class GeminiLiveClient(
             onConnectionStateChanged(LiveConnectionState.ERROR, outcome.message)
         } else if (outcome is LiveConnectOutcome.Ready) {
             reconnectAttempts.set(0)
-            bumpInactivityTimer(gen)
+            startInactivityWatcher(gen)
         }
         return outcome
     }
@@ -148,7 +151,7 @@ class GeminiLiveClient(
         if (!isSetupReady.get()) return false
         val ws = activeWebSocket ?: return false
         val json = GeminiLiveProtocol.buildRealtimeAudioJson(base64Pcm)
-        bumpInactivityTimer(sessionGeneration.get())
+        recordActivity()
         val sent = ws.send(json)
         if (!sent) {
             PetLogger.w("Gemini Live ws.send(audio) returned false.")
@@ -165,8 +168,20 @@ class GeminiLiveClient(
         if (!isSetupReady.get()) return false
         val ws = activeWebSocket ?: return false
         PetLogger.d("Gemini Live sending realtimeInput.audioStreamEnd")
-        bumpInactivityTimer(sessionGeneration.get())
+        recordActivity()
         return ws.send(GeminiLiveProtocol.buildAudioStreamEndJson())
+    }
+
+    fun sendVideoFrameBase64(base64Jpeg: String): Boolean {
+        if (!isSetupReady.get() || base64Jpeg.isBlank()) return false
+        val ws = activeWebSocket ?: return false
+        val json = GeminiLiveProtocol.buildRealtimeVideoJson(base64Jpeg)
+        recordActivity()
+        val sent = ws.send(json)
+        if (!sent) {
+            PetLogger.w("Gemini Live ws.send(video) returned false.")
+        }
+        return sent
     }
 
     fun sendClientTextTurn(text: String): Boolean {
@@ -174,7 +189,7 @@ class GeminiLiveClient(
         val ws = activeWebSocket ?: return false
         val json = GeminiLiveProtocol.buildClientTextTurnJson(text)
         PetLogger.d("Gemini Live sending clientContent text turn (${text.length} chars)")
-        bumpInactivityTimer(sessionGeneration.get())
+        recordActivity()
         return ws.send(json)
     }
 
@@ -183,7 +198,7 @@ class GeminiLiveClient(
         val ws = activeWebSocket ?: return false
         val json = GeminiLiveProtocol.buildToolResponseJson(responses)
         PetLogger.d("Gemini Live sending toolResponse (${responses.size} responses)")
-        bumpInactivityTimer(sessionGeneration.get())
+        recordActivity()
         return ws.send(json)
     }
 
@@ -207,21 +222,33 @@ class GeminiLiveClient(
         runCatching { old?.close(1000, "Closing session") }
     }
 
-    private fun bumpInactivityTimer(gen: Long) {
-        inactivityJob?.cancel()
-        inactivityJob = scope.launch {
-            delay(SESSION_INACTIVITY_TIMEOUT_MS.milliseconds)
-            if (sessionDesired.get() && sessionGeneration.get() == gen) {
-                PetLogger.d("Gemini Live session timed out due to inactivity; closing cleanly.")
-                sessionDesired.set(false)
-                isSetupReady.set(false)
-                closeSocketOnly()
-                onConnectionStateChanged(
-                    LiveConnectionState.OFFLINE,
-                    "Live session closed after inactivity timeout."
-                )
+    private fun recordActivity() {
+        lastActivityAtMs.set(System.currentTimeMillis())
+    }
+
+    private fun startInactivityWatcher(gen: Long) {
+        recordActivity()
+        val previous = inactivityJob
+        val next = scope.launch {
+            while (isActive && sessionDesired.get() && sessionGeneration.get() == gen) {
+                delay(5_000.milliseconds)
+                if (!sessionDesired.get() || sessionGeneration.get() != gen) break
+                val idleMs = System.currentTimeMillis() - lastActivityAtMs.get()
+                if (idleMs >= SESSION_INACTIVITY_TIMEOUT_MS) {
+                    PetLogger.d("Gemini Live session timed out after ${idleMs}ms of inactivity; closing cleanly.")
+                    sessionDesired.set(false)
+                    isSetupReady.set(false)
+                    closeSocketOnly()
+                    onConnectionStateChanged(
+                        LiveConnectionState.OFFLINE,
+                        "Live session closed after inactivity timeout."
+                    )
+                    break
+                }
             }
         }
+        inactivityJob = next
+        previous?.cancel()
     }
 
     private fun scheduleReconnectIfDesired(reason: String) {
@@ -339,7 +366,7 @@ class GeminiLiveClient(
 
     private fun handleRawFrame(gen: Long, rawJson: String) {
         if (sessionGeneration.get() != gen) return
-        bumpInactivityTimer(gen)
+        recordActivity()
         val events = GeminiLiveProtocol.parseServerMessage(rawJson)
         if (events.isEmpty()) {
             PetLogger.w("Gemini Live unrecognized server frame: ${rawJson.take(280)}")

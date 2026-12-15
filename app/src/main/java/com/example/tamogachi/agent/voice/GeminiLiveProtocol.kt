@@ -38,6 +38,7 @@ object GeminiLiveProtocol {
     const val WS_BASE_URL =
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     const val INPUT_AUDIO_MIME_TYPE = "audio/pcm;rate=16000"
+    const val INPUT_VIDEO_MIME_TYPE = "image/jpeg"
 
     fun normalizeModelResource(modelName: String): String {
         val clean = modelName.trim().ifEmpty { "gemini-4-live" }
@@ -52,7 +53,8 @@ object GeminiLiveProtocol {
         voiceName: String,
         petStats: PetStats,
         recognitionLanguage: String = "en-IN",
-        includeTools: Boolean = true
+        includeTools: Boolean = true,
+        compressionTriggerTokens: Int = com.example.tamogachi.agent.config.AgentSettings.DEFAULT_COMPRESSION_TRIGGER_TOKENS
     ): String {
         val systemText = PetPersonalityPrompt.buildLiveSystemInstruction(
             petStats = petStats,
@@ -70,6 +72,10 @@ object GeminiLiveProtocol {
                         )
                     )
                 )
+            ),
+            "contextWindowCompression" to linkedMapOf(
+                "triggerTokens" to compressionTriggerTokens,
+                "slidingWindow" to emptyMap<String, Any?>()
             ),
             "inputAudioTranscription" to emptyMap<String, Any?>(),
             "outputAudioTranscription" to emptyMap<String, Any?>(),
@@ -96,6 +102,20 @@ object GeminiLiveProtocol {
                 "audio" to linkedMapOf(
                     "mimeType" to INPUT_AUDIO_MIME_TYPE,
                     "data" to base64Pcm
+                )
+            )
+        )
+    )
+
+    /**
+     * Encodes one compressed JPEG screen frame using the current `realtimeInput.video` schema.
+     */
+    fun buildRealtimeVideoJson(base64Jpeg: String): String = SimpleJson.stringify(
+        linkedMapOf(
+            "realtimeInput" to linkedMapOf(
+                "video" to linkedMapOf(
+                    "mimeType" to INPUT_VIDEO_MIME_TYPE,
+                    "data" to base64Jpeg
                 )
             )
         )

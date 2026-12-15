@@ -90,13 +90,13 @@ This document provides architectural context and roadmap status for **PetAgent**
 - [x] Auto-expanding in-overlay confirmation card with short vibration + configurable timeout (default 60s, treated as Deny).
 - [x] Light `PetRepository` (`mood` & `energy` stats influencing idle animation).
 
-### Phase 4: Gemini Live Voice & Real-Time Assistant — **DONE**
-- [x] `RECORD_AUDIO` runtime permission + guarded `FOREGROUND_SERVICE_MICROPHONE` fallback in `AgentForegroundService`.
-- [x] Persistent OkHttp WebSocket (`GeminiLiveClient`, `GeminiLiveProtocol`) to `BidiGenerateContent` with `gemini-4-live`, `AUDIO` modality, `speechConfig` preset voices (`Aoede`/`Puck`/`Kore`/`Charon`/`Fenrir`), `inputAudioTranscription`, `outputAudioTranscription`, `setupComplete` handshake, inactivity timeout, and auto-reconnect.
-- [x] Full-duplex streaming PCM (`LiveAudioEngine`): 16 kHz mono capture with `VOICE_COMMUNICATION` + `AcousticEchoCanceler` + `NoiseSuppressor`; low-latency 24 kHz mono streaming `AudioTrack` output with real-time RMS mouth sync.
-- [x] Instant barge-in (`serverContent.interrupted` flushes queued playback immediately and transitions back to `listening`).
-- [x] Synthesized 24 kHz local SFX (`PetSoundEffects` / `LiveSfxSynthesizer`) with subtle pitch randomization for connect, speech-end chirp, tool start, barge-in, and errors.
-- [x] Live function calling (`LiveToolDeclarations`, `LiveToolExecutor`) wiring phone actions and autonomous `run_phone_task` loops with `SensitiveActionPolicy` manual confirmation gates.
+### Phase 4: Gemini Live Voice, Vision & Real-Time Assistant — **DONE**
+- [x] `RECORD_AUDIO` + `FOREGROUND_SERVICE_MEDIA_PROJECTION` permissions and Android 14+ `specialUse|microphone|mediaProjection` foreground promotion (`AgentForegroundService`).
+- [x] Persistent OkHttp WebSocket (`GeminiLiveClient`, `GeminiLiveProtocol`) to `BidiGenerateContent` with `gemini-4-live`, `AUDIO` modality, `contextWindowCompression.slidingWindow`, `speechConfig` preset voices, `inputAudioTranscription`/`outputAudioTranscription`, `setupComplete` handshake, inactivity timeout, and auto-reconnect.
+- [x] Full-duplex streaming PCM (`LiveAudioEngine`): 16 kHz mono capture with `VOICE_COMMUNICATION` + `AcousticEchoCanceler` + `NoiseSuppressor`; low-latency 24 kHz mono streaming `AudioTrack` output with real-time RMS mouth sync and instant `interrupted` barge-in flushing.
+- [x] Adaptive `MediaProjection` + `VirtualDisplay` live screen streaming (`LiveScreenCapturer`, `ScreenFrameAnalyzer`) sending changed ~1 FPS JPEG frames (`realtimeInput.video`), hiding the floating overlay cleanly during capture, and pausing on `FLAG_SECURE`, passwords, or banking apps.
+- [x] Hybrid fast UI control: reactive `PetAccessibilityService` transition events (`awaitUiSettled`), direct `open_settings_panel` intents, friendly app-name resolution in `open_app`, and post-action compact screen responses in `LiveToolExecutor` with `SensitiveActionPolicy` confirmation gates.
+- [x] Synthesized 24 kHz local SFX (`PetSoundEffects` / `LiveSfxSynthesizer`) with subtle pitch randomization.
 
 ### Phase 5: Notification Listener & Proactive Triggers — **TODO**
 - [ ] Implement `NotificationListenerService` feeding structured notifications into perception.
