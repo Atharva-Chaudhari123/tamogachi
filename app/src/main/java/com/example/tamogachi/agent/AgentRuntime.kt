@@ -29,6 +29,7 @@ import com.example.tamogachi.agent.model.AgentLogEntry
 import com.example.tamogachi.agent.model.PerceptionStatus
 import com.example.tamogachi.agent.model.ScreenSnapshot
 import com.example.tamogachi.agent.perception.AccessibilityScreenPerceiver
+import com.example.tamogachi.agent.perception.ScreenAnnotator
 import com.example.tamogachi.agent.perception.ScreenPerceiver
 import com.example.tamogachi.agent.perception.ScreenTreeBuilder
 import com.example.tamogachi.agent.pet.PetRepository
@@ -47,6 +48,7 @@ import com.example.tamogachi.agent.voice.LiveScreenCapturer
 import com.example.tamogachi.agent.voice.LiveServerEvent
 import com.example.tamogachi.agent.voice.LiveSessionPhase
 import com.example.tamogachi.agent.voice.LiveSfxSynthesizer
+import com.example.tamogachi.agent.voice.LiveToolCallDeduplicator
 import com.example.tamogachi.agent.voice.LiveToolExecutor
 import com.example.tamogachi.agent.voice.LiveToolResponseItem
 import com.example.tamogachi.agent.voice.PendingSpokenTask
@@ -78,6 +80,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicLong
@@ -183,6 +186,9 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     private var activeLiveToolJob: Job? = null
 
     @Volatile
+    private var continuousScrollJob: Job? = null
+
+    @Volatile
     private var activeInputTranscriptId: Long? = null
 
     @Volatile
@@ -203,6 +209,11 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     private var activeInputTranscriptBuffer = StringBuilder()
     private var activeOutputTranscriptBuffer = StringBuilder()
     private val cancelledToolCallIds = mutableSetOf<String>()
+    private val pendingToolQueueLock = Any()
+    private val pendingLiveToolCalls = ArrayDeque<LiveFunctionCall>()
+    private val liveToolWorkerRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val liveToolGeneration = AtomicLong(0L)
+    private val liveToolDeduplicator = LiveToolCallDeduplicator()
 
     val settings: StateFlow<AgentSettings>
         get() = settingsRepository?.settings ?: _fallbackSettings.asStateFlow()
@@ -284,6 +295,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
 
             val screenPerceiver = AccessibilityScreenPerceiver(
                 serviceProvider = { serviceRef.get() },
+                ownPackageName = appCtx.packageName,
                 withHiddenOverlayForScreenshot = { block ->
                     val mgr = overlayManager
                     if (mgr != null) mgr.withHiddenForScreenshot(block) else block()
@@ -334,6 +346,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                         ttsManager.speak(text, current.speechSpeed, current.recognitionLanguage)
                     }
                 },
+                isLiveScreenSharingProvider = { _voiceState.value.isScreenSharing },
                 awaitUiSettled = { maxWaitMs ->
                     awaitUiSettled(maxWaitMs)
                 }
@@ -404,10 +417,10 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                 appContext = appCtx,
                 onCapturedAudioChunkBase64 = { base64Pcm, rms ->
                     geminiLiveClient?.sendAudioChunkBase64(base64Pcm)
-                    if (rms >= 0.02f) {
+                    if (rms >= 0.0012f) {
                         recordConversationActivity()
                     }
-                    val smoothed = (rms * 5f).coerceIn(0f, 1f)
+                    val smoothed = (rms * 12f).coerceIn(0f, 1f)
                     if (kotlin.math.abs(smoothed - _voiceState.value.micAudioLevel) > 0.04f) {
                         _voiceState.update { it.copy(micAudioLevel = smoothed) }
                     }
@@ -415,6 +428,30 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                 onCaptureGated = {
                     if (_voiceState.value.micAudioLevel > 0f) {
                         _voiceState.update { it.copy(micAudioLevel = 0f) }
+                    }
+                },
+                onSilencedChanged = { silenced, reason ->
+                    runtimeScope.launch {
+                        if (silenced) {
+                            val msg = reason ?: "Microphone silenced by another app."
+                            _voiceState.update {
+                                it.copy(
+                                    voiceError = msg,
+                                    micAudioLevel = 0f,
+                                    currentModeLabel = if (it.isLiveSessionActive) "Live: Mic Silenced" else it.currentModeLabel
+                                )
+                            }
+                            appendLog("LIVE_AUDIO", false, msg)
+                        } else {
+                            _voiceState.update {
+                                if (!it.isLiveSessionActive) it
+                                else it.copy(
+                                    voiceError = if (it.currentModeLabel == "Live: Mic Silenced") null else it.voiceError,
+                                    currentModeLabel = if (it.currentModeLabel == "Live: Mic Silenced") "Live: Listening" else it.currentModeLabel
+                                )
+                            }
+                            appendLog("LIVE_AUDIO", true, "Microphone input restored.")
+                        }
                     }
                 },
                 onUserSpeechEndedLocal = {
@@ -469,15 +506,25 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                 isAccessibilityConnected = { _isServiceConnected.value },
                 isOverlayVisible = { overlayManager?.isVisible?.value == true },
                 isTaskRunning = { loopController?.state?.value?.isRunning == true },
+                activeGoalProvider = { controller.state.value.takeIf { it.isRunning }?.goal },
                 isScreenSharing = { _voiceState.value.isScreenSharing },
                 isBlindsActive = { overlayManager?.isBlindsActive?.value == true },
                 petStatsProvider = { petRepo.stats.value },
                 onStartAutonomousGoal = { goal -> startAutonomousTask(appCtx, goal) },
                 onStopAutonomousGoal = { stopAutonomousTask(appCtx, "Stopped by Gemini Live tool call.") },
+                onStartContinuousScroll = { direction, mode, intervalMs ->
+                    startContinuousScroll(direction, mode, intervalMs)
+                },
+                onStopContinuousScroll = {
+                    cancelContinuousScroll("Stopped by Gemini Live tool call.")
+                },
                 onRequestStartScreenShare = { requestScreenShareAndAwait(appCtx) },
                 onStopScreenShare = { stopScreenShare(appCtx) },
                 onEnterBlindsMode = { enterBlindsMode(appCtx) },
                 onExitBlindsMode = { exitBlindsModeForPhoneAction() },
+                onLocateVisualTarget = { target, screenshot, compact ->
+                    llmClient.locateVisualTarget(target, screenshot, compact)
+                },
                 awaitUiSettled = { maxWaitMs -> awaitUiSettled(maxWaitMs) },
                 requestManualConfirmation = { summary, reason ->
                     val snap = screenPerceiver.latestSnapshot()
@@ -500,6 +547,13 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                 isPasswordFocusedProvider = { isPasswordFieldCurrentlyFocused() },
                 captureAccessibilityBitmapProvider = { maxWidthPx ->
                     captureBitmapViaAccessibility(maxWidthPx)
+                },
+                annotateFrame = { rawBmp ->
+                    val dm = appCtx.resources.displayMetrics
+                    val dw = dm.widthPixels.coerceAtLeast(rawBmp.width)
+                    val dh = dm.heightPixels.coerceAtLeast(rawBmp.height)
+                    val snap = screenPerceiver.captureScreen()
+                    ScreenAnnotator.annotateCopy(rawBmp, snap, dw, dh)
                 },
                 onScreenFrameBase64 = { base64Jpeg ->
                     geminiLiveClient?.sendVideoFrameBase64(base64Jpeg)
@@ -600,15 +654,163 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     }
 
     private suspend fun awaitUiSettled(maxWaitMs: Long) {
-        val clampedWait = maxWaitMs.coerceIn(120L, 2500L)
+        val clampedWait = maxWaitMs.coerceIn(90L, 2500L)
         val sawChange = withTimeoutOrNull(clampedWait.milliseconds) {
             uiTransitionEvents.first()
             true
         } ?: false
         if (sawChange) {
             // Short animation settle debounce once the window transition event fires.
-            delay(160.milliseconds)
+            delay(100.milliseconds)
         }
+    }
+
+    private fun cancelContinuousScroll(reason: String) {
+        val job = continuousScrollJob
+        continuousScrollJob = null
+        if (job?.isActive == true) {
+            job.cancel()
+            appendLog("CONTINUOUS_SCROLL", true, reason)
+        }
+    }
+
+    private fun continuousScrollFingerprint(snapshot: ScreenSnapshot): String {
+        val body = snapshot.compactElements.joinToString("|") { el ->
+            "${el.shortType}:${el.label.orEmpty()}:${el.bounds.centerX}:${el.bounds.centerY}"
+        }
+        return "${snapshot.packageName.orEmpty()}:${snapshot.windowTitle.orEmpty()}#$body"
+    }
+
+    private fun startContinuousScroll(
+        direction: String,
+        mode: String,
+        intervalMs: Long?
+    ): Boolean {
+        if (!_isServiceConnected.value) return false
+        if (loopController?.state?.value?.isRunning == true) return false
+        val performer = actionPerformer ?: return false
+        val perceiver = this.perceiver ?: return false
+
+        val normalizedMode = if (mode == "pages") "pages" else "until_stop"
+        var normalizedDir = when (direction.trim().lowercase()) {
+            "forward", "up" -> "up"
+            "backward", "down" -> "down"
+            "left" -> "left"
+            "right" -> "right"
+            else -> if (normalizedMode == "pages") "left" else "up"
+        }
+        val stepDelayMs = (intervalMs ?: if (normalizedMode == "pages") 1050L else 950L)
+            .coerceIn(500L, 4000L)
+        val maxSteps = if (normalizedMode == "pages") 25 else 120
+
+        cancelContinuousScroll("Replaced by new continuous scroll ($normalizedMode/$normalizedDir).")
+
+        val job = runtimeScope.launch {
+            val seenFingerprints = linkedSetOf<String>()
+            var initialSnap = perceiver.captureScreen()
+
+            // If flipping "all pages" on a paged screen (e.g. Samsung App Drawer) that reopened on a later/last page,
+            // jump cleanly to Page 1 first so the user actually sees pages 1..N in order.
+            if (normalizedMode == "pages") {
+                val page1Target = initialSnap.compactElements.firstOrNull { el ->
+                    val lbl = el.label.orEmpty().trim()
+                    el.isClickable &&
+                        lbl.matches(Regex("^page\\s+1\\s+of\\s+\\d+.*", RegexOption.IGNORE_CASE)) &&
+                        !lbl.contains("current page", ignoreCase = true)
+                }
+                if (page1Target != null) {
+                    val jumpRes = performer.clickElementByIndex(page1Target.index)
+                    if (jumpRes.success) {
+                        delay(520.milliseconds)
+                        if (!isActive || !_voiceState.value.isLiveSessionActive) return@launch
+                        initialSnap = perceiver.captureScreen()
+                        appendLog("CONTINUOUS_SCROLL", true, "Jumped to Page 1 before flipping all pages.")
+                    }
+                }
+            }
+
+            var prevFp = continuousScrollFingerprint(initialSnap)
+            seenFingerprints.add(prevFp)
+
+            var stepsDone = 0
+            var unchangedStreak = 0
+            var reversedOnWall = false
+            var naturalFinishReason: String? = null
+
+            while (isActive && stepsDone < maxSteps) {
+                if (!_voiceState.value.isLiveSessionActive ||
+                    loopController?.state?.value?.isRunning == true ||
+                    overlayManager?.isBlindsActive?.value == true
+                ) {
+                    break
+                }
+
+                val swipeRes = performer.swipeDirection(normalizedDir, 280L)
+                if (!swipeRes.success) {
+                    naturalFinishReason = "Swipe blocked: ${swipeRes.message}"
+                    break
+                }
+                stepsDone++
+                recordConversationActivity()
+
+                delay(stepDelayMs.milliseconds)
+
+                if (!isActive || !_voiceState.value.isLiveSessionActive) break
+
+                val afterSnap = perceiver.captureScreen()
+                val afterFp = continuousScrollFingerprint(afterSnap)
+
+                if (normalizedMode == "pages") {
+                    if (afterFp == prevFp) {
+                        if (stepsDone == 1 && !reversedOnWall && (normalizedDir == "left" || normalizedDir == "right")) {
+                            // Started directly against an end wall without clickable Page 1 dot: reverse direction once.
+                            normalizedDir = if (normalizedDir == "left") "right" else "left"
+                            reversedOnWall = true
+                            appendLog("CONTINUOUS_SCROLL", true, "Hit page wall on step 1; reversing direction to '$normalizedDir'.")
+                            continue
+                        }
+                        naturalFinishReason = "Reached the last page after $stepsDone page flip(s)."
+                        break
+                    }
+                    if (!seenFingerprints.add(afterFp)) {
+                        naturalFinishReason = "Wrapped back to an already-seen page after $stepsDone page flip(s)."
+                        break
+                    }
+                } else {
+                    if (afterFp == prevFp) {
+                        unchangedStreak++
+                        if (unchangedStreak >= 2) {
+                            naturalFinishReason = "Reached the end of the feed after $stepsDone scroll(s)."
+                            break
+                        }
+                    } else {
+                        unchangedStreak = 0
+                    }
+                }
+                prevFp = afterFp
+            }
+
+            if (stepsDone >= maxSteps && naturalFinishReason == null) {
+                naturalFinishReason = "Reached continuous scroll limit ($maxSteps steps)."
+            }
+
+            if (naturalFinishReason != null) {
+                appendLog("CONTINUOUS_SCROLL", true, naturalFinishReason)
+                if (normalizedMode == "pages" && _voiceState.value.isLiveSessionActive) {
+                    geminiLiveClient?.sendClientTextTurn(
+                        "[System update: Finished flipping all pages ($stepsDone step(s): $naturalFinishReason). Reply in 1-4 words.]"
+                    )
+                }
+            }
+        }
+
+        continuousScrollJob = job
+        appendLog(
+            "CONTINUOUS_SCROLL",
+            true,
+            "Started continuous_scroll(mode=$normalizedMode, dir=$normalizedDir, interval=${stepDelayMs}ms)."
+        )
+        return true
     }
 
     private fun resolveLiveActivePackage(): String? {
@@ -779,8 +981,15 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     }
 
     internal fun stopLiveVoiceInternal() {
+        cancelContinuousScroll("Live voice stopped.")
+        liveToolGeneration.incrementAndGet()
+        synchronized(pendingToolQueueLock) {
+            pendingLiveToolCalls.clear()
+        }
         activeLiveToolJob?.cancel()
         activeLiveToolJob = null
+        liveToolWorkerRunning.set(false)
+        liveToolDeduplicator.reset()
         activeInputTranscriptId = null
         activeOutputTranscriptId = null
         activeInputTranscriptBuffer.clear()
@@ -1300,10 +1509,11 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                         )
                         _voiceState.update { it.copy(lastTranscript = combined) }
 
-                        if (loopState.value.isRunning &&
-                            VoiceCommandMatcher.isStopOrCancelCommand(combined)
-                        ) {
-                            stopAutonomousTask(appCtx, "Stopped by live voice command: \"$combined\".")
+                        if (VoiceCommandMatcher.isStopOrCancelCommand(combined)) {
+                            cancelContinuousScroll("Stopped by live voice command: \"$combined\".")
+                            if (loopState.value.isRunning) {
+                                stopAutonomousTask(appCtx, "Stopped by live voice command: \"$combined\".")
+                            }
                         }
                     }
                 }
@@ -1376,45 +1586,143 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     }
 
     private fun executeLiveToolCallsAsync(calls: List<LiveFunctionCall>) {
+        if (calls.isEmpty()) return
+        val callSummary = calls.joinToString(", ") { "${it.name}#${it.id.ifBlank { "?" }}" }
+        PetLogger.d("Gemini Live received toolCall batch (${calls.size}): [$callSummary]")
+
+        synchronized(pendingToolQueueLock) {
+            pendingLiveToolCalls.addAll(calls)
+        }
+        startLiveToolWorkerIfNeeded()
+    }
+
+    private fun startLiveToolWorkerIfNeeded() {
         val executor = liveToolExecutor ?: return
         val client = geminiLiveClient ?: return
-        val firstToolName = calls.firstOrNull()?.name
+        if (!liveToolWorkerRunning.compareAndSet(false, true)) return
 
-        petSoundEffects?.play(LiveSfxSynthesizer.EffectType.TASK_START)
-        _voiceState.update {
-            it.copy(
-                livePhase = LiveSessionPhase.EXECUTING_TOOL,
-                activeToolName = firstToolName,
-                currentModeLabel = "Live Tool: $firstToolName"
-            )
-        }
-        AgentForegroundService.current()?.refreshNotificationForCurrentState()
-
+        val expectedGeneration = liveToolGeneration.get()
         activeLiveToolJob = runtimeScope.launch(Dispatchers.Default) {
             val responses = mutableListOf<LiveToolResponseItem>()
-            for (call in calls) {
+            var announcedToolUi = false
+
+            suspend fun executeOneQueuedCall(call: LiveFunctionCall) {
+                if (liveToolGeneration.get() != expectedGeneration) return
                 val cancelled = synchronized(cancelledToolCallIds) {
                     cancelledToolCallIds.remove(call.id)
                 }
-                if (cancelled) continue
-                responses.add(executor.execute(call))
-            }
-            if (responses.isNotEmpty() && client.isReady()) {
-                client.sendToolResponses(responses)
-            }
-            _voiceState.update { state ->
-                val nextPhase = when {
-                    !state.isLiveSessionActive -> LiveSessionPhase.OFFLINE
-                    state.isSpeaking -> LiveSessionPhase.SPEAKING
-                    else -> LiveSessionPhase.THINKING
+                if (cancelled) {
+                    PetLogger.d("Live toolCall skipped (cancelled by server): ${call.name}#${call.id}")
+                    return
                 }
-                state.copy(
-                    activeToolName = null,
-                    livePhase = nextPhase,
-                    currentModeLabel = if (state.isLiveSessionActive) "Live: ${nextPhase.label}" else state.currentModeLabel
-                )
+
+                when (val decision = liveToolDeduplicator.begin(call)) {
+                    LiveToolCallDeduplicator.BeginDecision.SkipInFlightSameId -> {
+                        PetLogger.d("LIVE_TOOL_DEDUP skipped in-flight call id=${call.id} (${call.name})")
+                    }
+
+                    is LiveToolCallDeduplicator.BeginDecision.ReturnDeduplicated -> {
+                        PetLogger.d("LIVE_TOOL_DEDUP skipped duplicate ${call.name}#${call.id}; returning cached/idempotent result.")
+                        appendLog("LIVE_TOOL_DEDUP", true, "Skipped duplicate ${call.name} (already executed).")
+                        responses.add(decision.response)
+                    }
+
+                    LiveToolCallDeduplicator.BeginDecision.Execute -> {
+                        if (!announcedToolUi) {
+                            announcedToolUi = true
+                            petSoundEffects?.play(LiveSfxSynthesizer.EffectType.TASK_START)
+                            _voiceState.update {
+                                it.copy(
+                                    livePhase = LiveSessionPhase.EXECUTING_TOOL,
+                                    activeToolName = call.name,
+                                    currentModeLabel = "Live Tool: ${call.name}"
+                                )
+                            }
+                            AgentForegroundService.current()?.refreshNotificationForCurrentState()
+                        } else {
+                            _voiceState.update {
+                                it.copy(
+                                    activeToolName = call.name,
+                                    currentModeLabel = "Live Tool: ${call.name}"
+                                )
+                            }
+                        }
+
+                        var result: LiveToolResponseItem? = null
+                        var completed = false
+                        try {
+                            result = executor.execute(call)
+                            completed = true
+                            responses.add(result)
+                        } finally {
+                            liveToolDeduplicator.finish(call, result, executed = completed)
+                        }
+                    }
+                }
             }
-            AgentForegroundService.current()?.refreshNotificationForCurrentState()
+
+            try {
+                // Short coalesce window collects back-to-back toolCall frames emitted within the same turn.
+                delay(110.milliseconds)
+
+                while (liveToolGeneration.get() == expectedGeneration) {
+                    var nextCall = synchronized(pendingToolQueueLock) {
+                        if (pendingLiveToolCalls.isNotEmpty()) pendingLiveToolCalls.removeFirst() else null
+                    }
+                    if (nextCall == null) {
+                        // Brief settle check in case another toolCall frame arrived while the prior tool ran.
+                        delay(120.milliseconds)
+                        nextCall = synchronized(pendingToolQueueLock) {
+                            if (pendingLiveToolCalls.isNotEmpty()) pendingLiveToolCalls.removeFirst() else null
+                        }
+                        if (nextCall == null) break
+                    }
+
+                    executeOneQueuedCall(nextCall)
+
+                    if (responses.size >= 10 &&
+                        liveToolGeneration.get() == expectedGeneration &&
+                        client.isReady()
+                    ) {
+                        client.sendToolResponses(responses.toList())
+                        responses.clear()
+                    }
+                }
+
+                if (responses.isNotEmpty() &&
+                    liveToolGeneration.get() == expectedGeneration &&
+                    client.isReady()
+                ) {
+                    client.sendToolResponses(responses.toList())
+                }
+            } finally {
+                val hasMore = synchronized(pendingToolQueueLock) {
+                    if (liveToolGeneration.get() != expectedGeneration) {
+                        pendingLiveToolCalls.clear()
+                    }
+                    pendingLiveToolCalls.isNotEmpty()
+                }
+                if (activeLiveToolJob === coroutineContext[Job]) {
+                    activeLiveToolJob = null
+                }
+                liveToolWorkerRunning.set(false)
+                _voiceState.update { state ->
+                    val nextPhase = when {
+                        !state.isLiveSessionActive -> LiveSessionPhase.OFFLINE
+                        state.isSpeaking -> LiveSessionPhase.SPEAKING
+                        else -> LiveSessionPhase.THINKING
+                    }
+                    state.copy(
+                        activeToolName = null,
+                        livePhase = nextPhase,
+                        currentModeLabel = if (state.isLiveSessionActive) "Live: ${nextPhase.label}" else state.currentModeLabel
+                    )
+                }
+                AgentForegroundService.current()?.refreshNotificationForCurrentState()
+                if (hasMore && liveToolGeneration.get() == expectedGeneration && client.isReady()) {
+                    startLiveToolWorkerIfNeeded()
+                }
+            }
         }
     }
 
@@ -1688,6 +1996,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             return false
         }
         recordConversationActivity()
+        cancelContinuousScroll("Entered Ambient Blinds.")
         if (_voiceState.value.isScreenSharing) {
             stopScreenShare(context)
         }
@@ -1759,6 +2068,19 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             return false
         }
 
+        val currentLoop = loopController?.state?.value
+        if (currentLoop?.isRunning == true &&
+            LiveToolCallDeduplicator.normalizeGoal(currentLoop.goal) ==
+            LiveToolCallDeduplicator.normalizeGoal(cleanGoal)
+        ) {
+            appendLog(
+                "AGENT",
+                true,
+                "Ignoring duplicate start for already-running goal \"$cleanGoal\" (step ${currentLoop.currentStep}/${currentLoop.maxSteps})."
+            )
+            return true
+        }
+
         _previewOverride.value = null
         _voiceState.update { it.copy(currentModeLabel = "Task", lastChatEmotion = null) }
         if (repo.currentSettings().liveScreenShareAutoStart &&
@@ -1781,6 +2103,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     }
 
     fun stopAutonomousTask(context: Context, reason: String = "Stopped by user.") {
+        cancelContinuousScroll(reason)
         cancelPendingSpokenTask()
         loopController?.stop(reason)
         AgentForegroundService.stopTask(context.applicationContext)
@@ -1966,6 +2289,15 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
         steps: Int
     ): ActionResult =
         runAction { it.adjustVolume(direction, percent, stream, steps) }
+
+    override suspend fun clickByText(query: String): ActionResult =
+        runAction { it.clickByText(query) }
+
+    override suspend fun typeTextAndSubmit(text: String, submit: Boolean): ActionResult =
+        runAction { it.typeTextAndSubmit(text, submit) }
+
+    override suspend fun submitOrPressEnter(): ActionResult =
+        runAction { it.submitOrPressEnter() }
 
     fun clearLogs() {
         _logs.value = emptyList()

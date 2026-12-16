@@ -31,7 +31,7 @@ data class AgentSettings(
         const val DEFAULT_LIVE_MODEL_NAME = "gemini-4-live"
         const val DEFAULT_LIVE_VOICE_NAME = "Aoede"
         val SUPPORTED_LIVE_VOICES = listOf("Aoede", "Puck", "Kore", "Charon", "Fenrir")
-        const val DEFAULT_COMPRESSION_TRIGGER_TOKENS = 60_000
+        const val DEFAULT_COMPRESSION_TRIGGER_TOKENS = 16_000
         const val DEFAULT_MAX_STEPS = 20
         const val MIN_STEPS = 1
         const val MAX_STEPS_CAP = 50

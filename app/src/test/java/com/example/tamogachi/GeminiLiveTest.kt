@@ -34,6 +34,7 @@ class GeminiLiveTest {
 
         val genConfig = setup["generationConfig"] as Map<String, Any?>
         assertEquals(listOf("AUDIO"), genConfig["responseModalities"])
+        assertEquals(GeminiLiveProtocol.DEFAULT_LIVE_MAX_OUTPUT_TOKENS, (genConfig["maxOutputTokens"] as Number).toInt())
 
         val speechConfig = genConfig["speechConfig"] as Map<String, Any?>
         val voiceConfig = speechConfig["voiceConfig"] as Map<String, Any?>
@@ -42,6 +43,7 @@ class GeminiLiveTest {
 
         assertTrue(setup.containsKey("contextWindowCompression"))
         val compression = setup["contextWindowCompression"] as Map<String, Any?>
+        assertEquals(16_000, (compression["triggerTokens"] as Number).toInt())
         assertTrue(compression.containsKey("slidingWindow"))
         assertTrue(setup.containsKey("inputAudioTranscription"))
         assertTrue(setup.containsKey("outputAudioTranscription"))
@@ -235,6 +237,9 @@ class GeminiLiveTest {
         assertTrue(declNames.contains(LiveToolDeclarations.TOOL_ADJUST_VOLUME))
         assertTrue(declNames.contains(LiveToolDeclarations.TOOL_ENTER_BLINDS_MODE))
         assertTrue(declNames.contains(LiveToolDeclarations.TOOL_EXIT_BLINDS_MODE))
+        assertTrue(declNames.contains(LiveToolDeclarations.TOOL_CLICK_TEXT))
+        assertTrue(declNames.contains(LiveToolDeclarations.TOOL_TAP_VISUAL))
+        assertTrue(declNames.contains(LiveToolDeclarations.TOOL_PRESS_ENTER))
     }
 
     @Test
@@ -313,5 +318,559 @@ class GeminiLiveTest {
             )
             assertEquals("open_app signal must switch blinds off back to bubble mode", false, blinds)
         }
+    }
+
+    @Test
+    fun `click_text falls back to visual coordinate grounding when accessibility misses`() {
+        var tappedPercent: Pair<Float, Float>? = null
+        val perceiver = object : com.example.tamogachi.agent.perception.ScreenPerceiver {
+            override fun captureScreen() = com.example.tamogachi.agent.model.ScreenSnapshot(
+                snapshotId = 1L,
+                timestampMs = 1L,
+                status = com.example.tamogachi.agent.model.PerceptionStatus.SUCCESS,
+                packageName = "com.msrtc.app",
+                windowTitle = "Search"
+            )
+            override fun latestSnapshot() = captureScreen()
+            override suspend fun captureScreenshotBase64() = "ZmFrZV9qcGVn"
+        }
+        val performer = object : com.example.tamogachi.agent.action.ActionPerformer {
+            override suspend fun performBack() = com.example.tamogachi.agent.model.ActionResult(true, "BACK", "ok")
+            override suspend fun performHome() = com.example.tamogachi.agent.model.ActionResult(true, "HOME", "ok")
+            override suspend fun performRecents() = com.example.tamogachi.agent.model.ActionResult(true, "RECENTS", "ok")
+            override suspend fun clickElementByIndex(index: Int) = com.example.tamogachi.agent.model.ActionResult(true, "CLICK", "ok")
+            override suspend fun tapAt(x: Float, y: Float) = com.example.tamogachi.agent.model.ActionResult(true, "TAP", "ok")
+            override suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long) =
+                com.example.tamogachi.agent.model.ActionResult(true, "SWIPE", "ok")
+            override suspend fun typeText(text: String) = com.example.tamogachi.agent.model.ActionResult(true, "TYPE", "ok")
+            override suspend fun scrollForward() = com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_F", "ok")
+            override suspend fun scrollBackward() = com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_B", "ok")
+            override suspend fun openApp(packageName: String) = com.example.tamogachi.agent.model.ActionResult(true, "OPEN", "ok")
+            override suspend fun openSettingsPanel(settingKey: String) = com.example.tamogachi.agent.model.ActionResult(true, "PANEL", "ok")
+            override suspend fun clickByText(query: String) =
+                com.example.tamogachi.agent.model.ActionResult(false, "CLICK_TEXT($query)", "Not in accessibility")
+            override suspend fun tapPercent(xPercent: Float, yPercent: Float): com.example.tamogachi.agent.model.ActionResult {
+                tappedPercent = xPercent to yPercent
+                return com.example.tamogachi.agent.model.ActionResult(true, "TAP_PERCENT", "ok")
+            }
+        }
+        val executor = com.example.tamogachi.agent.voice.LiveToolExecutor(
+            perceiver = perceiver,
+            actionPerformer = performer,
+            isAccessibilityConnected = { true },
+            isOverlayVisible = { true },
+            isTaskRunning = { false },
+            petStatsProvider = { PetStats() },
+            onStartAutonomousGoal = { true },
+            onStopAutonomousGoal = {},
+            onLocateVisualTarget = { _, _, _ ->
+                com.example.tamogachi.agent.llm.VisualTargetLocateResult(
+                    found = true,
+                    xPercent = 42.5f,
+                    yPercent = 63.0f,
+                    reason = "Centered on Pune Swargate dropdown row"
+                )
+            },
+            requestManualConfirmation = { _, _ -> true },
+            onLogToolEvent = { _, _ -> }
+        )
+
+        kotlinx.coroutines.runBlocking {
+            val res = executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall(
+                    "call_99",
+                    LiveToolDeclarations.TOOL_CLICK_TEXT,
+                    mapOf("text" to "Pune Swargate")
+                )
+            )
+            @Suppress("UNCHECKED_CAST")
+            val output = res.response["output"] as Map<String, Any?>
+            assertEquals(true, output["success"])
+            assertEquals(42.5f to 63.0f, tappedPercent)
+        }
+    }
+
+    @Test
+    fun `tool call deduplicator enforces call id and semantic cooldowns across burst repeats`() {
+        var fakeNow = 10_000L
+        val dedup = com.example.tamogachi.agent.voice.LiveToolCallDeduplicator { fakeNow }
+
+        val firstType = com.example.tamogachi.agent.voice.LiveFunctionCall(
+            id = "id_1",
+            name = LiveToolDeclarations.TOOL_TYPE_TEXT,
+            args = mapOf("text" to "Nandurbar", "submit" to false)
+        )
+        assertTrue(dedup.begin(firstType) is com.example.tamogachi.agent.voice.LiveToolCallDeduplicator.BeginDecision.Execute)
+        // Exact same call.id while in-flight is ignored.
+        assertTrue(dedup.begin(firstType) is com.example.tamogachi.agent.voice.LiveToolCallDeduplicator.BeginDecision.SkipInFlightSameId)
+
+        // Different call.id with identical args while in-flight is deduplicated cleanly.
+        val overlappingDup = firstType.copy(id = "id_2")
+        val inFlightDup = dedup.begin(overlappingDup)
+        assertTrue(inFlightDup is com.example.tamogachi.agent.voice.LiveToolCallDeduplicator.BeginDecision.ReturnDeduplicated)
+
+        val response = com.example.tamogachi.agent.voice.LiveToolResponseItem(
+            id = "id_1",
+            name = LiveToolDeclarations.TOOL_TYPE_TEXT,
+            response = mapOf("output" to mapOf("success" to true, "message" to "Typed Nandurbar"))
+        )
+        dedup.finish(firstType, response, executed = true)
+
+        // Exact same call.id replayed after completion returns cached result.
+        val replaySameId = dedup.begin(firstType)
+        assertTrue(replaySameId is com.example.tamogachi.agent.voice.LiveToolCallDeduplicator.BeginDecision.ReturnDeduplicated)
+
+        // Identical semantic repeat 500ms later is blocked within stateful cooldown (2500ms).
+        fakeNow += 500L
+        val rapidRepeat = dedup.begin(firstType.copy(id = "id_3"))
+        assertTrue(rapidRepeat is com.example.tamogachi.agent.voice.LiveToolCallDeduplicator.BeginDecision.ReturnDeduplicated)
+        @Suppress("UNCHECKED_CAST")
+        val dupOutput = (rapidRepeat as com.example.tamogachi.agent.voice.LiveToolCallDeduplicator.BeginDecision.ReturnDeduplicated)
+            .response.response["output"] as Map<String, Any?>
+        assertEquals(true, dupOutput["deduplicated"])
+
+        // Different text arg is allowed immediately.
+        val differentArg = com.example.tamogachi.agent.voice.LiveFunctionCall(
+            id = "id_4",
+            name = LiveToolDeclarations.TOOL_TYPE_TEXT,
+            args = mapOf("text" to "Pune", "submit" to false)
+        )
+        assertTrue(dedup.begin(differentArg) is com.example.tamogachi.agent.voice.LiveToolCallDeduplicator.BeginDecision.Execute)
+        dedup.finish(differentArg, null, executed = false)
+
+        // Repeatable navigation tool blocks simultaneous burst (<150ms) and allows intentional rapid page flips (>=150ms).
+        val scroll1 = com.example.tamogachi.agent.voice.LiveFunctionCall(
+            id = "s_1",
+            name = LiveToolDeclarations.TOOL_SCROLL_SCREEN,
+            args = mapOf("direction" to "down")
+        )
+        assertTrue(dedup.begin(scroll1) is com.example.tamogachi.agent.voice.LiveToolCallDeduplicator.BeginDecision.Execute)
+        dedup.finish(
+            scroll1,
+            com.example.tamogachi.agent.voice.LiveToolResponseItem(
+                "s_1",
+                LiveToolDeclarations.TOOL_SCROLL_SCREEN,
+                mapOf("output" to mapOf("success" to true, "message" to "Scrolled"))
+            ),
+            executed = true
+        )
+        fakeNow += 80L
+        assertTrue(dedup.begin(scroll1.copy(id = "s_2")) is com.example.tamogachi.agent.voice.LiveToolCallDeduplicator.BeginDecision.ReturnDeduplicated)
+        fakeNow += 200L
+        assertTrue(dedup.begin(scroll1.copy(id = "s_3")) is com.example.tamogachi.agent.voice.LiveToolCallDeduplicator.BeginDecision.Execute)
+    }
+
+    @Test
+    fun `run_phone_task is idempotent and direct ui tools refuse to fight active autonomous loop`() {
+        var startCount = 0
+        var clickCount = 0
+        val perceiver = object : com.example.tamogachi.agent.perception.ScreenPerceiver {
+            override fun captureScreen() = com.example.tamogachi.agent.model.ScreenSnapshot(
+                snapshotId = 1L,
+                timestampMs = 1L,
+                status = com.example.tamogachi.agent.model.PerceptionStatus.SUCCESS,
+                packageName = "com.msrtc.app",
+                windowTitle = "Search"
+            )
+            override fun latestSnapshot() = captureScreen()
+        }
+        val performer = object : com.example.tamogachi.agent.action.ActionPerformer {
+            override suspend fun performBack() = com.example.tamogachi.agent.model.ActionResult(true, "BACK", "ok")
+            override suspend fun performHome() = com.example.tamogachi.agent.model.ActionResult(true, "HOME", "ok")
+            override suspend fun performRecents() = com.example.tamogachi.agent.model.ActionResult(true, "RECENTS", "ok")
+            override suspend fun clickElementByIndex(index: Int) = com.example.tamogachi.agent.model.ActionResult(true, "CLICK", "ok")
+            override suspend fun tapAt(x: Float, y: Float) = com.example.tamogachi.agent.model.ActionResult(true, "TAP", "ok")
+            override suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long) =
+                com.example.tamogachi.agent.model.ActionResult(true, "SWIPE", "ok")
+            override suspend fun typeText(text: String) = com.example.tamogachi.agent.model.ActionResult(true, "TYPE", "ok")
+            override suspend fun scrollForward() = com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_F", "ok")
+            override suspend fun scrollBackward() = com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_B", "ok")
+            override suspend fun openApp(packageName: String) = com.example.tamogachi.agent.model.ActionResult(true, "OPEN", "ok")
+            override suspend fun openSettingsPanel(settingKey: String) = com.example.tamogachi.agent.model.ActionResult(true, "PANEL", "ok")
+            override suspend fun clickByText(query: String): com.example.tamogachi.agent.model.ActionResult {
+                clickCount++
+                return com.example.tamogachi.agent.model.ActionResult(true, "CLICK_TEXT", "ok")
+            }
+        }
+        val executor = com.example.tamogachi.agent.voice.LiveToolExecutor(
+            perceiver = perceiver,
+            actionPerformer = performer,
+            isAccessibilityConnected = { true },
+            isOverlayVisible = { true },
+            isTaskRunning = { true },
+            activeGoalProvider = { "Select Nandurbar to Pune bus" },
+            petStatsProvider = { PetStats() },
+            onStartAutonomousGoal = {
+                startCount++
+                true
+            },
+            onStopAutonomousGoal = {},
+            requestManualConfirmation = { _, _ -> true },
+            onLogToolEvent = { _, _ -> }
+        )
+
+        kotlinx.coroutines.runBlocking {
+            val dupTask = executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall(
+                    "t1",
+                    LiveToolDeclarations.TOOL_RUN_PHONE_TASK,
+                    mapOf("goal" to "  select   nandurbar to pune bus ")
+                )
+            )
+            @Suppress("UNCHECKED_CAST")
+            val taskOut = dupTask.response["output"] as Map<String, Any?>
+            assertEquals(true, taskOut["success"])
+            assertEquals(true, taskOut["already_running"])
+            assertEquals(true, taskOut["deduplicated"])
+            assertEquals(0, startCount)
+
+            val collidingClick = executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall(
+                    "c_collide",
+                    LiveToolDeclarations.TOOL_CLICK_TEXT,
+                    mapOf("text" to "Nandurbar")
+                )
+            )
+            @Suppress("UNCHECKED_CAST")
+            val clickOut = collidingClick.response["output"] as Map<String, Any?>
+            assertEquals(false, clickOut["success"])
+            assertEquals(0, clickCount)
+        }
+    }
+
+    @Test
+    fun `horizontal pagers are excluded from vertical scroll and calendar date queries match day cells`() {
+        assertTrue(
+            com.example.tamogachi.agent.action.ScreenGestureGeometry.isLikelyHorizontalContainer(
+                className = "androidx.viewpager.widget.ViewPager",
+                viewId = "com.google.android.youtube:id/view_pager",
+                rowCount = null,
+                columnCount = null
+            )
+        )
+        assertEquals(
+            false,
+            com.example.tamogachi.agent.action.ScreenGestureGeometry.isLikelyHorizontalContainer(
+                className = "android.support.v7.widget.RecyclerView",
+                viewId = "com.google.android.youtube:id/results",
+                rowCount = 20,
+                columnCount = 1
+            )
+        )
+
+        val bounds = com.example.tamogachi.agent.model.ElementBounds(100, 200, 220, 320)
+        fun element(idx: Int, label: String, clickable: Boolean) = com.example.tamogachi.agent.model.CompactElement(
+            index = idx,
+            shortType = "TextView",
+            label = label,
+            viewIdShort = null,
+            bounds = bounds,
+            isClickable = clickable,
+            isEditable = false,
+            isScrollable = false,
+            isFocused = false,
+            isCheckable = true,
+            isChecked = false,
+            isEnabled = true,
+            isPassword = false
+        )
+        val elements = listOf(
+            element(1, "16 Dec 2026 (Current selection: Wednesday, 16 December 2026)", clickable = false),
+            element(34, "Thursday, 17 December 2026", clickable = true),
+            element(35, "Friday, 18 December 2026", clickable = true)
+        )
+        assertEquals(35, com.example.tamogachi.agent.perception.ElementTextMatcher.findBestMatch(elements, "18/12/2026")?.index)
+        assertEquals(34, com.example.tamogachi.agent.perception.ElementTextMatcher.findBestMatch(elements, "17 Dec 2026")?.index)
+        assertEquals(35, com.example.tamogachi.agent.perception.ElementTextMatcher.findBestMatch(elements, "December 18")?.index)
+
+        assertEquals(
+            com.example.tamogachi.agent.voice.LiveToolCallDeduplicator.canonicalSignature(
+                LiveToolDeclarations.TOOL_TYPE_TEXT,
+                mapOf("text" to "Nashik", "submit" to true)
+            ),
+            com.example.tamogachi.agent.voice.LiveToolCallDeduplicator.canonicalSignature(
+                LiveToolDeclarations.TOOL_TYPE_TEXT,
+                mapOf("text" to "Nashik", "submit" to false)
+            )
+        )
+    }
+
+    @Test
+    fun `find_on_screen scrolls long lists to find 6am alarm and toggles only active row switch`() {
+        var currentPage = 0
+        val clickedIndices = mutableListOf<Int>()
+
+        fun el(
+            index: Int,
+            type: String,
+            label: String,
+            top: Int,
+            checkable: Boolean = false,
+            checked: Boolean = false
+        ) = com.example.tamogachi.agent.model.CompactElement(
+            index = index,
+            shortType = type,
+            label = label,
+            viewIdShort = null,
+            bounds = com.example.tamogachi.agent.model.ElementBounds(
+                if (checkable) 900 else 60,
+                top,
+                if (checkable) 1060 else 400,
+                top + 120
+            ),
+            isClickable = true,
+            isEditable = false,
+            isScrollable = false,
+            isFocused = false,
+            isCheckable = checkable,
+            isChecked = checked,
+            isEnabled = true,
+            isPassword = false
+        )
+
+        val pages = listOf(
+            // Page 0: other alarms + an OFF 06:00 alarm (so toggle_off must keep scrolling to find the ON one)
+            listOf(
+                el(10, "TextView", "05:30 (05 30 )", top = 300),
+                el(11, "Switch", "05 30 , Daily", top = 300, checkable = true, checked = false),
+                el(13, "TextView", "06:00 (06 )", top = 600),
+                el(21, "Switch", "06 , Every Monday", top = 600, checkable = true, checked = false),
+                el(31, "TextView", "06:05 (06 05 )", top = 900),
+                el(33, "Switch", "06 05 , Thu", top = 900, checkable = true, checked = true)
+            ),
+            // Page 1: contains the active 06:00 AM alarm (checked = true)
+            listOf(
+                el(24, "ViewGroup", "06 , Thursday, 17 December, On, Double tap to edit.", top = 900),
+                el(25, "TextView", "06:00 (06 )", top = 900),
+                el(27, "Switch", "06 , Thursday, 17 December", top = 900, checkable = true, checked = true),
+                el(37, "TextView", "06:06 (06 06 )", top = 1300)
+            )
+        )
+
+        val perceiver = object : com.example.tamogachi.agent.perception.ScreenPerceiver {
+            override fun captureScreen() = com.example.tamogachi.agent.model.ScreenSnapshot(
+                snapshotId = currentPage.toLong() + 1L,
+                timestampMs = 1L,
+                status = com.example.tamogachi.agent.model.PerceptionStatus.SUCCESS,
+                packageName = "com.sec.android.app.clockpackage",
+                windowTitle = "Clock",
+                compactElements = pages[currentPage]
+            )
+            override fun latestSnapshot() = captureScreen()
+        }
+        val performer = object : com.example.tamogachi.agent.action.ActionPerformer {
+            override suspend fun performBack() = com.example.tamogachi.agent.model.ActionResult(true, "BACK", "ok")
+            override suspend fun performHome() = com.example.tamogachi.agent.model.ActionResult(true, "HOME", "ok")
+            override suspend fun performRecents() = com.example.tamogachi.agent.model.ActionResult(true, "RECENTS", "ok")
+            override suspend fun clickElementByIndex(index: Int): com.example.tamogachi.agent.model.ActionResult {
+                clickedIndices.add(index)
+                return com.example.tamogachi.agent.model.ActionResult(true, "CLICK($index)", "Clicked $index")
+            }
+            override suspend fun tapAt(x: Float, y: Float) = com.example.tamogachi.agent.model.ActionResult(true, "TAP", "ok")
+            override suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long) =
+                com.example.tamogachi.agent.model.ActionResult(true, "SWIPE", "ok")
+            override suspend fun typeText(text: String) = com.example.tamogachi.agent.model.ActionResult(true, "TYPE", "ok")
+            override suspend fun scrollForward(): com.example.tamogachi.agent.model.ActionResult {
+                return if (currentPage < pages.lastIndex) {
+                    currentPage++
+                    com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_F", "Scrolled page")
+                } else {
+                    com.example.tamogachi.agent.model.ActionResult(false, "SCROLL_F", "End")
+                }
+            }
+            override suspend fun scrollBackward(): com.example.tamogachi.agent.model.ActionResult {
+                return if (currentPage > 0) {
+                    currentPage--
+                    com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_B", "Scrolled page")
+                } else {
+                    com.example.tamogachi.agent.model.ActionResult(false, "SCROLL_B", "Top")
+                }
+            }
+            override suspend fun openApp(packageName: String) = com.example.tamogachi.agent.model.ActionResult(true, "OPEN", "ok")
+            override suspend fun openSettingsPanel(settingKey: String) = com.example.tamogachi.agent.model.ActionResult(true, "PANEL", "ok")
+        }
+
+        val executor = com.example.tamogachi.agent.voice.LiveToolExecutor(
+            perceiver = perceiver,
+            actionPerformer = performer,
+            isAccessibilityConnected = { true },
+            isOverlayVisible = { true },
+            isTaskRunning = { false },
+            petStatsProvider = { PetStats() },
+            onStartAutonomousGoal = { true },
+            onStopAutonomousGoal = {},
+            requestManualConfirmation = { _, _ -> true },
+            onLogToolEvent = { _, _ -> }
+        )
+
+        kotlinx.coroutines.runBlocking {
+            val res = executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall(
+                    "find_6am",
+                    LiveToolDeclarations.TOOL_FIND_ON_SCREEN,
+                    mapOf("query" to "6 am", "action" to "toggle_off", "scroll_to_find" to true)
+                )
+            )
+            @Suppress("UNCHECKED_CAST")
+            val output = res.response["output"] as Map<String, Any?>
+            assertEquals(true, output["success"])
+            assertEquals("Should scroll to page 1 and toggle ONLY the ON 06:00 switch [27], not 06:05 or OFF [21]", listOf(27), clickedIndices)
+        }
+    }
+
+    @Test
+    fun `app package resolver matches Google Play Store, Playstore, and Samsung brand prefixes`() {
+        val apps = listOf(
+            "YouTube" to "com.google.android.youtube",
+            "Play Store" to "com.android.vending",
+            "Calculator" to "com.sec.android.app.popupcalculator",
+            "Gallery" to "com.sec.android.gallery3d",
+            "Clock" to "com.sec.android.app.clockpackage"
+        )
+        assertEquals("com.android.vending", com.example.tamogachi.agent.action.AppPackageResolver.resolvePackage("Google Play Store", apps))
+        assertEquals("com.android.vending", com.example.tamogachi.agent.action.AppPackageResolver.resolvePackage("playstore", apps))
+        assertEquals("com.sec.android.app.popupcalculator", com.example.tamogachi.agent.action.AppPackageResolver.resolvePackage("Calculator", apps))
+        assertEquals("com.sec.android.gallery3d", com.example.tamogachi.agent.action.AppPackageResolver.resolvePackage("Samsung Gallery", apps))
+    }
+
+    @Test
+    fun `continuous_scroll declaration and LiveToolExecutor start-stop-cancel routing work`() {
+        val decl = LiveToolDeclarations.buildFunctionDeclarations()
+            .firstOrNull { it["name"] == LiveToolDeclarations.TOOL_CONTINUOUS_SCROLL }
+        assertTrue("continuous_scroll tool should be declared", decl != null)
+
+        assertEquals(
+            com.example.tamogachi.agent.voice.LiveToolCallDeduplicator.REPEATABLE_BURST_COOLDOWN_MS,
+            com.example.tamogachi.agent.voice.LiveToolCallDeduplicator.cooldownForToolMs(LiveToolDeclarations.TOOL_CONTINUOUS_SCROLL)
+        )
+
+        val startedCalls = mutableListOf<Triple<String, String, Long?>>()
+        var stopCalls = 0
+
+        val perceiver = object : com.example.tamogachi.agent.perception.ScreenPerceiver {
+            override fun captureScreen() = com.example.tamogachi.agent.model.ScreenSnapshot(
+                snapshotId = 1L,
+                timestampMs = 1L,
+                status = com.example.tamogachi.agent.model.PerceptionStatus.SUCCESS,
+                packageName = "com.sec.android.app.launcher",
+                windowTitle = "Home",
+                compactElements = emptyList()
+            )
+            override fun latestSnapshot() = captureScreen()
+        }
+        val performer = object : com.example.tamogachi.agent.action.ActionPerformer {
+            override suspend fun performBack() = com.example.tamogachi.agent.model.ActionResult(true, "BACK", "ok")
+            override suspend fun performHome() = com.example.tamogachi.agent.model.ActionResult(true, "HOME", "ok")
+            override suspend fun performRecents() = com.example.tamogachi.agent.model.ActionResult(true, "RECENTS", "ok")
+            override suspend fun clickElementByIndex(index: Int) = com.example.tamogachi.agent.model.ActionResult(true, "CLICK", "ok")
+            override suspend fun tapAt(x: Float, y: Float) = com.example.tamogachi.agent.model.ActionResult(true, "TAP", "ok")
+            override suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long) =
+                com.example.tamogachi.agent.model.ActionResult(true, "SWIPE", "ok")
+            override suspend fun typeText(text: String) = com.example.tamogachi.agent.model.ActionResult(true, "TYPE", "ok")
+            override suspend fun scrollForward() = com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_F", "ok")
+            override suspend fun scrollBackward() = com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_B", "ok")
+            override suspend fun openApp(packageName: String) = com.example.tamogachi.agent.model.ActionResult(true, "OPEN", "ok")
+            override suspend fun openSettingsPanel(settingKey: String) = com.example.tamogachi.agent.model.ActionResult(true, "PANEL", "ok")
+        }
+
+        val executor = com.example.tamogachi.agent.voice.LiveToolExecutor(
+            perceiver = perceiver,
+            actionPerformer = performer,
+            isAccessibilityConnected = { true },
+            isOverlayVisible = { true },
+            isTaskRunning = { false },
+            petStatsProvider = { PetStats() },
+            onStartAutonomousGoal = { true },
+            onStopAutonomousGoal = {},
+            onStartContinuousScroll = { dir, mode, intervalMs ->
+                startedCalls.add(Triple(dir, mode, intervalMs))
+                true
+            },
+            onStopContinuousScroll = { stopCalls++ },
+            requestManualConfirmation = { _, _ -> true },
+            onLogToolEvent = { _, _ -> }
+        )
+
+        kotlinx.coroutines.runBlocking {
+            val startRes = executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall(
+                    "cs_start",
+                    LiveToolDeclarations.TOOL_CONTINUOUS_SCROLL,
+                    mapOf("action" to "start", "direction" to "left", "mode" to "pages", "interval_ms" to 1100)
+                )
+            )
+            @Suppress("UNCHECKED_CAST")
+            val startOut = startRes.response["output"] as Map<String, Any?>
+            assertEquals(true, startOut["success"])
+            assertEquals(true, startOut["scrolling"])
+            assertEquals(listOf(Triple("left", "pages", 1100L)), startedCalls)
+            assertEquals(0, stopCalls)
+
+            // Another UI navigation tool automatically cancels continuous scroll first.
+            executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall(
+                    "cs_home",
+                    LiveToolDeclarations.TOOL_PRESS_HOME,
+                    emptyMap()
+                )
+            )
+            assertEquals(1, stopCalls)
+
+            val stopRes = executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall(
+                    "cs_stop",
+                    LiveToolDeclarations.TOOL_CONTINUOUS_SCROLL,
+                    mapOf("action" to "stop")
+                )
+            )
+            @Suppress("UNCHECKED_CAST")
+            val stopOut = stopRes.response["output"] as Map<String, Any?>
+            assertEquals(true, stopOut["success"])
+            assertEquals(false, stopOut["scrolling"])
+            assertEquals(2, stopCalls)
+        }
+    }
+
+    @Test
+    fun `safeRemainingTrackBufferMs never locks speaker gate after flush or stale drain`() {
+        val rate = 24_000
+        // Actively playing: 24,000 frames written, 12,000 played, last write 100ms ago -> 500ms remaining
+        assertEquals(
+            500L,
+            PcmAudioMath.safeRemainingTrackBufferMs(
+                totalWrittenFrames = 24_000L,
+                playbackHeadFrames = 12_000L,
+                sampleRateHz = rate,
+                lastWriteAtMs = 1_000L,
+                nowMs = 1_100L,
+                maxDrainWindowMs = 2_200L
+            )
+        )
+
+        // Post-flush barge-in race: lastWriteAtMs == 0L must immediately return 0ms even if framesWritten > 0
+        assertEquals(
+            0L,
+            PcmAudioMath.safeRemainingTrackBufferMs(
+                totalWrittenFrames = 4_800L,
+                playbackHeadFrames = 0L,
+                sampleRateHz = rate,
+                lastWriteAtMs = 0L,
+                nowMs = 1_100L,
+                maxDrainWindowMs = 2_200L
+            )
+        )
+
+        // Stale HAL playbackHeadPosition past drain timeout: must return 0ms so mic gate cannot lock forever
+        assertEquals(
+            0L,
+            PcmAudioMath.safeRemainingTrackBufferMs(
+                totalWrittenFrames = 4_800L,
+                playbackHeadFrames = 0L,
+                sampleRateHz = rate,
+                lastWriteAtMs = 1_000L,
+                nowMs = 3_500L,
+                maxDrainWindowMs = 2_200L
+            )
+        )
     }
 }

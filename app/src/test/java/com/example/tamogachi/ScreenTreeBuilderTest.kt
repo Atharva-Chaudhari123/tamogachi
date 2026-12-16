@@ -198,4 +198,43 @@ class ScreenTreeBuilderTest {
         assertTrue(chunks.all { it.length <= 200 })
         assertEquals(lines, chunks.joinToString(separator = ""))
     }
+
+    @Test
+    fun `element text matcher prefers non-editable dropdown stop over focused input field`() {
+        val elements = listOf(
+            com.example.tamogachi.agent.model.CompactElement(
+                index = 0,
+                shortType = "EditText",
+                label = "Pune",
+                viewIdShort = "dest_input",
+                bounds = ElementBounds(40, 200, 900, 320),
+                isClickable = true,
+                isEditable = true,
+                isScrollable = false,
+                isFocused = true,
+                isCheckable = false,
+                isChecked = false,
+                isEnabled = true,
+                isPassword = false
+            ),
+            com.example.tamogachi.agent.model.CompactElement(
+                index = 1,
+                shortType = "TextView",
+                label = "Pune Swargate",
+                viewIdShort = "stop_name",
+                bounds = ElementBounds(40, 340, 900, 440),
+                isClickable = true,
+                isEditable = false,
+                isScrollable = false,
+                isFocused = false,
+                isCheckable = false,
+                isChecked = false,
+                isEnabled = true,
+                isPassword = false
+            )
+        )
+
+        val match = com.example.tamogachi.agent.perception.ElementTextMatcher.findBestMatch(elements, "Pune")
+        assertEquals(1, match?.index)
+    }
 }

@@ -20,10 +20,15 @@ object LiveToolDeclarations {
     const val TOOL_PRESS_HOME = "press_home"
     const val TOOL_PRESS_RECENTS = "press_recents"
     const val TOOL_CLICK_ELEMENT = "click_element"
+    const val TOOL_CLICK_TEXT = "click_text"
+    const val TOOL_FIND_ON_SCREEN = "find_on_screen"
+    const val TOOL_TAP_VISUAL = "tap_visual"
     const val TOOL_TAP_SCREEN = "tap_screen"
     const val TOOL_SWIPE_SCREEN = "swipe_screen"
     const val TOOL_TYPE_TEXT = "type_text"
+    const val TOOL_PRESS_ENTER = "press_enter"
     const val TOOL_SCROLL_SCREEN = "scroll_screen"
+    const val TOOL_CONTINUOUS_SCROLL = "continuous_scroll"
     const val TOOL_ADJUST_VOLUME = "adjust_volume"
     const val TOOL_ENTER_BLINDS_MODE = "enter_blinds_mode"
     const val TOOL_EXIT_BLINDS_MODE = "exit_blinds_mode"
@@ -102,6 +107,33 @@ object LiveToolDeclarations {
             required = listOf("index")
         ),
         declaration(
+            name = TOOL_CLICK_TEXT,
+            description = "Find and click a visible button, bus stop, dropdown suggestion, menu option, tab, or date by its exact or partial text across ALL active windows and popups (falls back to visual coordinate grounding if needed).",
+            properties = mapOf(
+                "text" to prop("STRING", "Visible label or partial text to click (e.g., 'Pune Swargate', '17', 'Search Buses').")
+            ),
+            required = listOf("text")
+        ),
+        declaration(
+            name = TOOL_FIND_ON_SCREEN,
+            description = "Search the screen (auto-scrolling long lists up and down if needed) for any label, alarm time (e.g. '6:00', '6 am'), setting, contact, or button. Returns exact indices, screen positions, and paired row Switch ON/OFF states so you can point out what's where or toggle/click it accurately.",
+            properties = mapOf(
+                "query" to prop("STRING", "Text, time, or item label to search for (e.g. '6 am', '06:00', 'Bluetooth', 'Save')."),
+                "action" to prop("STRING", "One of: 'find' (default, locate and report positions/states), 'click' (tap the match), 'toggle_off' (turn off a matching Switch if ON), 'toggle_on' (turn on a matching Switch if OFF)."),
+                "scroll_to_find" to prop("BOOLEAN", "Whether to scroll long lists automatically to find off-screen items (default true)."),
+                "max_scrolls" to prop("INTEGER", "Maximum scroll steps per direction while searching (default 10).")
+            ),
+            required = listOf("query")
+        ),
+        declaration(
+            name = TOOL_TAP_VISUAL,
+            description = "Use precision vision grounding on a high-res coordinate-grid screenshot to locate and tap any visual UI element, icon, calendar date, or custom canvas target by description.",
+            properties = mapOf(
+                "target" to prop("STRING", "Clear visual description of what to tap (e.g., 'the 17 date in tomorrow column', 'the Swargate option in dropdown', 'blue arrow icon').")
+            ),
+            required = listOf("target")
+        ),
+        declaration(
             name = TOOL_TAP_SCREEN,
             description = "Tap a location on screen. Prefer normalized percentage coordinates (x_percent, y_percent in 0..100) or exact display pixels (x, y) from get_screen_state.",
             properties = mapOf(
@@ -129,19 +161,35 @@ object LiveToolDeclarations {
         ),
         declaration(
             name = TOOL_TYPE_TEXT,
-            description = "Type text into the currently focused editable field on screen.",
+            description = "Type text into the focused editable field (auto-focuses an editable box if needed), optionally pressing Enter / Search.",
             properties = mapOf(
-                "text" to prop("STRING", "Text to enter into the focused input.")
+                "text" to prop("STRING", "Text to enter into the input field."),
+                "submit" to prop("BOOLEAN", "Set true to press Enter / IME Search after typing (leave false for autocomplete dropdowns).")
             ),
             required = listOf("text")
         ),
         declaration(
+            name = TOOL_PRESS_ENTER,
+            description = "Press Enter / Search / Done via IME action or by tapping the soft keyboard's action key."
+        ),
+        declaration(
             name = TOOL_SCROLL_SCREEN,
-            description = "Scroll lists forward/backward or perform a directional swipe ('up', 'down', 'left', 'right') with automatic swipe fallback.",
+            description = "Scroll a vertical feed or perform a single directional swipe. Use 'forward'/'down' to scroll further down the list, 'backward'/'up' to scroll back up toward the top, or 'left'/'right' to switch tabs/pages. When the user specifically says 'swipe up' or 'swipe down', prefer swipe_screen.",
             properties = mapOf(
                 "direction" to prop("STRING", "One of: 'forward', 'backward', 'up', 'down', 'left', 'right'.")
             ),
             required = listOf("direction")
+        ),
+        declaration(
+            name = TOOL_CONTINUOUS_SCROLL,
+            description = "Start or stop automatic repeated scrolling/page-flipping asynchronously while staying open to voice. Use mode='pages' (direction='left' on Samsung App Drawer/launcher) for 'show me all pages one by one' so it flips through every page automatically and stops at the end; use mode='until_stop' (direction='up' to move down a feed) for 'scroll until I tell you to stop'; use action='stop' to halt immediately.",
+            properties = mapOf(
+                "action" to prop("STRING", "One of: 'start', 'stop' (default 'start')."),
+                "direction" to prop("STRING", "Swipe direction: 'left' (next page), 'right' (prev page), 'up' (scroll feed down), or 'down' (scroll feed up)."),
+                "mode" to prop("STRING", "'pages' (flip all pages and auto-stop on repeat/end) or 'until_stop' (keep scrolling until stopped or feed ends)."),
+                "interval_ms" to prop("INTEGER", "Delay in ms between scrolls (500..4000, default ~1150).")
+            ),
+            required = listOf("action")
         ),
         declaration(
             name = TOOL_ENTER_BLINDS_MODE,

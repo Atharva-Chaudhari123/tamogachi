@@ -3,11 +3,17 @@ package com.example.tamogachi.agent.voice
 import com.example.tamogachi.agent.action.ActionPerformer
 import com.example.tamogachi.agent.llm.AgentEmotion
 import com.example.tamogachi.agent.llm.LlmDecision
+import com.example.tamogachi.agent.llm.VisualTargetLocateResult
 import com.example.tamogachi.agent.model.ActionResult
+import com.example.tamogachi.agent.model.CompactElement
 import com.example.tamogachi.agent.model.PerceptionStatus
+import com.example.tamogachi.agent.model.ScreenSnapshot
+import com.example.tamogachi.agent.perception.ElementTextMatcher
 import com.example.tamogachi.agent.perception.ScreenPerceiver
+import com.example.tamogachi.agent.perception.ScreenSearchMatch
 import com.example.tamogachi.agent.pet.PetStats
 import com.example.tamogachi.agent.safety.SensitiveActionPolicy
+import kotlin.math.roundToInt
 
 /**
  * Executes `toolCall` requests received from the Gemini Live WebSocket against PetAgent's
@@ -19,21 +25,34 @@ class LiveToolExecutor(
     private val isAccessibilityConnected: () -> Boolean,
     private val isOverlayVisible: () -> Boolean,
     private val isTaskRunning: () -> Boolean,
+    private val activeGoalProvider: () -> String? = { null },
     private val isScreenSharing: () -> Boolean = { false },
     private val isBlindsActive: () -> Boolean = { false },
     private val petStatsProvider: () -> PetStats,
     private val onStartAutonomousGoal: (String) -> Boolean,
     private val onStopAutonomousGoal: () -> Unit,
+    private val onStartContinuousScroll: (direction: String, mode: String, intervalMs: Long?) -> Boolean = { _, _, _ -> false },
+    private val onStopContinuousScroll: () -> Unit = {},
     private val onRequestStartScreenShare: suspend () -> Boolean = { false },
     private val onStopScreenShare: () -> Unit = {},
     private val onEnterBlindsMode: suspend () -> Boolean = { false },
     private val onExitBlindsMode: suspend () -> Boolean = { true },
+    private val onLocateVisualTarget: suspend (target: String, screenshotBase64: String, compactContext: String) -> VisualTargetLocateResult = { _, _, _ ->
+        VisualTargetLocateResult(found = false, reason = "Visual grounder unavailable.")
+    },
     private val awaitUiSettled: suspend (maxWaitMs: Long) -> Unit = {},
     private val requestManualConfirmation: suspend (actionSummary: String, reason: String) -> Boolean,
     private val onLogToolEvent: (success: Boolean, message: String) -> Unit
 ) {
 
     suspend fun execute(call: LiveFunctionCall): LiveToolResponseItem {
+        if (call.name != LiveToolDeclarations.TOOL_CONTINUOUS_SCROLL &&
+            call.name != LiveToolDeclarations.TOOL_GET_PET_STATUS &&
+            call.name != LiveToolDeclarations.TOOL_START_SCREEN_SHARE &&
+            call.name != LiveToolDeclarations.TOOL_STOP_SCREEN_SHARE
+        ) {
+            onStopContinuousScroll()
+        }
         ensureBubbleModeIfPhoneAction(call.name)
 
         val resultMap = when (call.name) {
@@ -82,6 +101,23 @@ class LiveToolExecutor(
                     errorResult("Missing required 'goal' argument.")
                 } else if (!isAccessibilityConnected()) {
                     errorResult("Accessibility service is disconnected. Ask the user to enable PetAgent Accessibility.")
+                } else if (isTaskRunning()) {
+                    val runningGoal = activeGoalProvider().orEmpty()
+                    val sameGoal = runningGoal.isNotEmpty() &&
+                        LiveToolCallDeduplicator.normalizeGoal(runningGoal) ==
+                        LiveToolCallDeduplicator.normalizeGoal(goal)
+                    if (sameGoal) {
+                        onLogToolEvent(true, "Live tool run_phone_task('$goal') -> deduplicated (already running)")
+                        linkedMapOf<String, Any?>(
+                            "success" to true,
+                            "already_running" to true,
+                            "deduplicated" to true,
+                            "goal" to goal,
+                            "message" to "Autonomous task '$goal' is already running. Wait for it to finish instead of restarting."
+                        )
+                    } else {
+                        errorResult("Another autonomous task ('$runningGoal') is already running. Call stop_phone_task first before starting a new task.")
+                    }
                 } else {
                     val started = onStartAutonomousGoal(goal)
                     onLogToolEvent(started, "Live tool run_phone_task(goal=\"$goal\") -> started=$started")
@@ -174,6 +210,8 @@ class LiveToolExecutor(
                 val setting = (call.args["setting"] as? String)?.trim().orEmpty()
                 if (setting.isEmpty()) {
                     errorResult("Missing 'setting' parameter.")
+                } else if (isTaskRunning()) {
+                    errorResult("An autonomous task is currently running. Call stop_phone_task first before direct screen actions.")
                 } else {
                     val res = actionPerformer.openSettingsPanel(setting)
                     onLogToolEvent(res.success, "Live tool open_settings_panel($setting) -> ${res.message}")
@@ -201,13 +239,25 @@ class LiveToolExecutor(
             }
 
             LiveToolDeclarations.TOOL_PRESS_BACK ->
-                actionResultWithPostScreen(actionPerformer.performBack())
+                if (isTaskRunning()) {
+                    errorResult("An autonomous task is currently running. Call stop_phone_task first.")
+                } else {
+                    actionResultWithPostScreen(actionPerformer.performBack())
+                }
 
             LiveToolDeclarations.TOOL_PRESS_HOME ->
-                actionResultWithPostScreen(actionPerformer.performHome())
+                if (isTaskRunning()) {
+                    errorResult("An autonomous task is currently running. Call stop_phone_task first.")
+                } else {
+                    actionResultWithPostScreen(actionPerformer.performHome())
+                }
 
             LiveToolDeclarations.TOOL_PRESS_RECENTS ->
-                actionResultWithPostScreen(actionPerformer.performRecents())
+                if (isTaskRunning()) {
+                    errorResult("An autonomous task is currently running. Call stop_phone_task first.")
+                } else {
+                    actionResultWithPostScreen(actionPerformer.performRecents())
+                }
 
             LiveToolDeclarations.TOOL_CLICK_ELEMENT -> {
                 val idx = (call.args["index"] as? Number)?.toInt()
@@ -221,6 +271,62 @@ class LiveToolExecutor(
                     )
                     executeWithSafety(decision, "click_element($idx)") {
                         actionPerformer.clickElementByIndex(idx)
+                    }
+                }
+            }
+
+            LiveToolDeclarations.TOOL_CLICK_TEXT -> {
+                val text = (call.args["text"] as? String)?.trim().orEmpty()
+                if (text.isEmpty()) {
+                    errorResult("Missing 'text' argument.")
+                } else {
+                    val decision = dummyDecision(
+                        action = LlmDecision.ACTION_CLICK_INDEX,
+                        message = "Click '$text'"
+                    )
+                    executeWithSafety(decision, "click_text($text)") {
+                        val a11yRes = actionPerformer.clickByText(text)
+                        if (a11yRes.success) {
+                            a11yRes
+                        } else {
+                            // Automatic high-precision visual grounding fallback when Accessibility lacks the label.
+                            performVisualLocateAndTap(text) ?: a11yRes
+                        }
+                    }
+                }
+            }
+
+            LiveToolDeclarations.TOOL_FIND_ON_SCREEN -> {
+                val query = (call.args["query"] as? String)?.trim().orEmpty()
+                val action = (call.args["action"] as? String)?.trim()?.lowercase().orEmpty().ifEmpty { "find" }
+                val scrollToFind = (call.args["scroll_to_find"] as? Boolean) ?: true
+                val maxScrolls = ((call.args["max_scrolls"] as? Number)?.toInt() ?: 10).coerceIn(1, 15)
+                if (query.isEmpty()) {
+                    errorResult("Missing required 'query' argument.")
+                } else if (action !in setOf("find", "click", "toggle_off", "toggle_on")) {
+                    errorResult("Invalid action '$action'. Use 'find', 'click', 'toggle_off', or 'toggle_on'.")
+                } else {
+                    executeFindOnScreen(
+                        query = query,
+                        action = action,
+                        scrollToFind = scrollToFind,
+                        maxScrolls = maxScrolls
+                    )
+                }
+            }
+
+            LiveToolDeclarations.TOOL_TAP_VISUAL -> {
+                val target = (call.args["target"] as? String)?.trim().orEmpty()
+                if (target.isEmpty()) {
+                    errorResult("Missing 'target' description.")
+                } else {
+                    val decision = dummyDecision(
+                        action = LlmDecision.ACTION_TAP,
+                        message = "Tap visual target: $target"
+                    )
+                    executeWithSafety(decision, "tap_visual($target)") {
+                        performVisualLocateAndTap(target)
+                            ?: ActionResult(false, "TAP_VISUAL($target)", "Screenshot unavailable for visual grounding.")
                     }
                 }
             }
@@ -308,6 +414,7 @@ class LiveToolExecutor(
 
             LiveToolDeclarations.TOOL_TYPE_TEXT -> {
                 val text = call.args["text"] as? String
+                val submit = (call.args["submit"] as? Boolean) == true
                 if (text.isNullOrEmpty()) {
                     errorResult("Missing 'text' argument.")
                 } else {
@@ -316,37 +423,87 @@ class LiveToolExecutor(
                         text = text,
                         message = "Type text (${text.length} chars)"
                     )
-                    executeWithSafety(decision, "type_text") {
-                        actionPerformer.typeText(text)
+                    executeWithSafety(decision, if (submit) "type_text(submit)" else "type_text") {
+                        actionPerformer.typeTextAndSubmit(text, submit)
                     }
                 }
             }
 
-            LiveToolDeclarations.TOOL_SCROLL_SCREEN -> {
-                val dir = (call.args["direction"] as? String)?.trim()?.lowercase() ?: "forward"
-                val pkg = perceiver.latestSnapshot()?.packageName.orEmpty().lowercase()
-                val isLauncherHome = pkg.contains("launcher") || pkg.contains("trebuchet")
-
-                val result = when {
-                    dir == "left" || dir == "right" -> actionPerformer.swipeDirection(dir)
-                    isLauncherHome && (dir == "up" || dir == "down" || dir == "app_drawer") ->
-                        actionPerformer.swipeDirection(dir)
-                    dir == "backward" -> actionPerformer.scrollBackward()
-                    dir == "up" -> {
-                        val scrollRes = actionPerformer.scrollBackward()
-                        if (scrollRes.success) scrollRes else actionPerformer.swipeDirection("up")
-                    }
-                    dir == "down" -> {
-                        val scrollRes = actionPerformer.scrollForward()
-                        if (scrollRes.success) scrollRes else actionPerformer.swipeDirection("down")
-                    }
-                    else -> {
-                        val scrollRes = actionPerformer.scrollForward()
-                        if (scrollRes.success) scrollRes else actionPerformer.swipeDirection("up")
-                    }
+            LiveToolDeclarations.TOOL_PRESS_ENTER -> {
+                val decision = dummyDecision(
+                    action = LlmDecision.ACTION_CLICK_INDEX,
+                    message = "Press Enter / Search"
+                )
+                executeWithSafety(decision, "press_enter") {
+                    actionPerformer.submitOrPressEnter()
                 }
-                onLogToolEvent(result.success, "Live tool scroll_screen($dir) -> ${result.message}")
-                actionResultWithPostScreen(result)
+            }
+
+            LiveToolDeclarations.TOOL_SCROLL_SCREEN -> {
+                if (isTaskRunning()) {
+                    errorResult("An autonomous task is currently running. Call stop_phone_task first.")
+                } else {
+                    val dir = (call.args["direction"] as? String)?.trim()?.lowercase() ?: "forward"
+                    val pkg = perceiver.latestSnapshot()?.packageName.orEmpty().lowercase()
+                    val isLauncherHome = pkg.contains("launcher") || pkg.contains("trebuchet")
+
+                    val result = when {
+                        dir == "left" || dir == "right" -> actionPerformer.swipeDirection(dir)
+                        isLauncherHome && (dir == "up" || dir == "down" || dir == "app_drawer") ->
+                            actionPerformer.swipeDirection(dir)
+                        dir == "backward" || dir == "up" -> {
+                            val scrollRes = actionPerformer.scrollBackward()
+                            if (scrollRes.success) scrollRes else actionPerformer.swipeDirection("down")
+                        }
+                        else -> {
+                            // "forward" or "down": move down the feed (physical finger drag upward fallback).
+                            val scrollRes = actionPerformer.scrollForward()
+                            if (scrollRes.success) scrollRes else actionPerformer.swipeDirection("up")
+                        }
+                    }
+                    onLogToolEvent(result.success, "Live tool scroll_screen($dir) -> ${result.message}")
+                    actionResultWithPostScreen(result)
+                }
+            }
+
+            LiveToolDeclarations.TOOL_CONTINUOUS_SCROLL -> {
+                val action = (call.args["action"] as? String)?.trim()?.lowercase() ?: "start"
+                if (action == "stop") {
+                    onStopContinuousScroll()
+                    onLogToolEvent(true, "Live tool continuous_scroll(stop)")
+                    linkedMapOf<String, Any?>(
+                        "success" to true,
+                        "scrolling" to false,
+                        "message" to "Stopped continuous scrolling."
+                    )
+                } else if (!isAccessibilityConnected()) {
+                    errorResult("Accessibility service is disconnected.")
+                } else if (isTaskRunning()) {
+                    errorResult("An autonomous task is currently running. Call stop_phone_task first.")
+                } else {
+                    val modeRaw = (call.args["mode"] as? String)?.trim()?.lowercase() ?: "until_stop"
+                    val mode = if (modeRaw == "pages" || modeRaw == "all_pages") "pages" else "until_stop"
+                    val defaultDir = if (mode == "pages") "left" else "up"
+                    val dir = (call.args["direction"] as? String)?.trim()?.lowercase()?.ifEmpty { defaultDir } ?: defaultDir
+                    val intervalMs = (call.args["interval_ms"] as? Number)?.toLong()
+                    val started = onStartContinuousScroll(dir, mode, intervalMs)
+                    onLogToolEvent(started, "Live tool continuous_scroll(start, dir=$dir, mode=$mode) -> started=$started")
+                    linkedMapOf<String, Any?>(
+                        "success" to started,
+                        "scrolling" to started,
+                        "direction" to dir,
+                        "mode" to mode,
+                        "message" to if (started) {
+                            if (mode == "pages") {
+                                "Flipping through all pages ($dir) one by one automatically. Stay silent while pages flip until the completion update."
+                            } else {
+                                "Continuously scrolling ($dir) until the user says stop or reaches the end."
+                            }
+                        } else {
+                            "Could not start continuous scrolling."
+                        }
+                    )
+                }
             }
 
             else -> errorResult("Unknown tool '${call.name}'.")
@@ -357,6 +514,216 @@ class LiveToolExecutor(
             name = call.name,
             response = linkedMapOf("output" to resultMap)
         )
+    }
+
+    private suspend fun performVisualLocateAndTap(targetDescription: String): ActionResult? {
+        val snap = perceiver.captureScreen()
+        val screenshot = perceiver.captureScreenshotBase64() ?: return null
+        val located = onLocateVisualTarget(targetDescription, screenshot, snap.toCompactString())
+        if (!located.found) {
+            return ActionResult(
+                success = false,
+                actionName = "TAP_VISUAL($targetDescription)",
+                message = "Visual grounder could not locate '$targetDescription': ${located.reason}"
+            )
+        }
+        val tapRes = actionPerformer.tapPercent(located.xPercent, located.yPercent)
+        return ActionResult(
+            success = tapRes.success,
+            actionName = "TAP_VISUAL($targetDescription)",
+            message = "${tapRes.message} (grounded '${targetDescription}' at ${located.xPercent.toInt()}%,${located.yPercent.toInt()}%: ${located.reason})"
+        )
+    }
+
+    private suspend fun executeFindOnScreen(
+        query: String,
+        action: String,
+        scrollToFind: Boolean,
+        maxScrolls: Int
+    ): Map<String, Any?> {
+        if (!isAccessibilityConnected()) {
+            return errorResult("Accessibility service is disconnected.")
+        }
+        if (action != "find" && isTaskRunning()) {
+            return errorResult("An autonomous task is currently running. Call stop_phone_task first before direct screen actions.")
+        }
+
+        val allowScroll = scrollToFind && !isTaskRunning()
+        var currentSnap = perceiver.captureScreen()
+        if (currentSnap.status != PerceptionStatus.SUCCESS) {
+            return errorResult(currentSnap.note ?: "Could not read active window (${currentSnap.status.name}).")
+        }
+
+        var currentMatches = ElementTextMatcher.findAllMatches(currentSnap.compactElements, query)
+        var fallbackMatchSnap: ScreenSnapshot? = if (currentMatches.isNotEmpty()) currentSnap else null
+        var fallbackMatches: List<ScreenSearchMatch> = currentMatches
+        var scrollsPerformed = 0
+
+        suspend fun scanDirection(forward: Boolean) {
+            var steps = 0
+            var lastFp = snapshotFingerprint(currentSnap)
+            while (!hasActionableMatch(currentMatches, action) && steps < maxScrolls) {
+                val scrollRes = if (forward) {
+                    actionPerformer.scrollForward()
+                } else {
+                    actionPerformer.scrollBackward()
+                }
+                if (!scrollRes.success) break
+                steps++
+                scrollsPerformed++
+                awaitUiSettled(420L)
+                val nextSnap = perceiver.captureScreen()
+                if (nextSnap.status != PerceptionStatus.SUCCESS) break
+                val nextFp = snapshotFingerprint(nextSnap)
+                currentSnap = nextSnap
+                currentMatches = ElementTextMatcher.findAllMatches(nextSnap.compactElements, query)
+                if (fallbackMatches.isEmpty() && currentMatches.isNotEmpty()) {
+                    fallbackMatchSnap = nextSnap
+                    fallbackMatches = currentMatches
+                }
+                if (nextFp == lastFp) break
+                lastFp = nextFp
+            }
+        }
+
+        if (!hasActionableMatch(currentMatches, action) && allowScroll) {
+            scanDirection(forward = true)
+            if (!hasActionableMatch(currentMatches, action)) {
+                scanDirection(forward = false)
+            }
+        }
+
+        val effectiveSnap = if (currentMatches.isNotEmpty()) currentSnap else (fallbackMatchSnap ?: currentSnap)
+        val effectiveMatches = if (currentMatches.isNotEmpty()) currentMatches else fallbackMatches
+
+        if (effectiveMatches.isEmpty()) {
+            onLogToolEvent(false, "Live tool find_on_screen('$query', action=$action) -> not found after $scrollsPerformed scroll(s)")
+            return linkedMapOf<String, Any?>(
+                "success" to false,
+                "found" to false,
+                "query" to query,
+                "scrolls_performed" to scrollsPerformed,
+                "package_name" to (effectiveSnap.packageName ?: ""),
+                "screen_compact" to effectiveSnap.toCompactString(),
+                "message" to "No element matching '$query' found (checked ${scrollsPerformed + 1} screen view(s) in ${effectiveSnap.windowTitle ?: effectiveSnap.packageName ?: "screen"})."
+            )
+        }
+
+        val (screenW, screenH) = actionPerformer.screenDimensions()
+        val matchPayload = effectiveMatches.take(8).map { hit ->
+            val el = hit.element
+            val sw = hit.pairedSwitch
+            val xPct = ((el.bounds.centerX.toFloat() / screenW.coerceAtLeast(1)) * 100f).roundToInt()
+            val yPct = ((el.bounds.centerY.toFloat() / screenH.coerceAtLeast(1)) * 100f).roundToInt()
+            linkedMapOf<String, Any?>(
+                "index" to el.index,
+                "label" to (el.label ?: ""),
+                "type" to el.shortType,
+                "x_px" to el.bounds.centerX,
+                "y_px" to el.bounds.centerY,
+                "x_percent" to xPct,
+                "y_percent" to yPct,
+                "position_hint" to formatPositionHint(xPct, yPct),
+                "clickable" to el.isClickable,
+                "checkable" to el.isCheckable,
+                "checked" to el.isChecked,
+                "paired_switch_index" to sw?.index,
+                "paired_switch_checked" to sw?.isChecked
+            )
+        }
+
+        if (action == "find") {
+            val summary = matchPayload.joinToString("; ") { m ->
+                val swState = (m["paired_switch_checked"] as? Boolean)?.let {
+                    if (it) " [switch ON idx=${m["paired_switch_index"]}]" else " [switch OFF idx=${m["paired_switch_index"]}]"
+                }.orEmpty()
+                "[${m["index"]}] \"${m["label"]}\" at ${m["position_hint"]} (${m["x_percent"]}%, ${m["y_percent"]}%)$swState"
+            }
+            onLogToolEvent(true, "Live tool find_on_screen('$query') -> ${effectiveMatches.size} match(es) after $scrollsPerformed scroll(s)")
+            return linkedMapOf<String, Any?>(
+                "success" to true,
+                "found" to true,
+                "query" to query,
+                "match_count" to effectiveMatches.size,
+                "scrolls_performed" to scrollsPerformed,
+                "package_name" to (effectiveSnap.packageName ?: ""),
+                "matches" to matchPayload,
+                "message" to "Found ${effectiveMatches.size} match(es) for '$query': $summary"
+            )
+        }
+
+        val chosen = pickMatchForAction(effectiveMatches, action)
+        if (action == "toggle_off" || action == "toggle_on") {
+            val wantChecked = action == "toggle_on"
+            val sw = chosen.pairedSwitch
+            if (sw != null && sw.isChecked == wantChecked) {
+                onLogToolEvent(true, "Live tool find_on_screen('$query', $action) -> already ${if (wantChecked) "ON" else "OFF"}")
+                return linkedMapOf<String, Any?>(
+                    "success" to true,
+                    "found" to true,
+                    "already_in_desired_state" to true,
+                    "query" to query,
+                    "matches" to matchPayload,
+                    "message" to "Matching item '${chosen.element.label}' is already ${if (wantChecked) "ON" else "OFF"}."
+                )
+            }
+            val targetEl: CompactElement = sw ?: chosen.element
+            val decision = dummyDecision(
+                action = LlmDecision.ACTION_CLICK_INDEX,
+                index = targetEl.index,
+                message = "Toggle '${chosen.element.label}' ${if (wantChecked) "ON" else "OFF"}"
+            )
+            return executeWithSafety(decision, "find_on_screen($query,$action)->idx=${targetEl.index}") {
+                actionPerformer.clickElementByIndex(targetEl.index)
+            }
+        }
+
+        // action == "click"
+        val targetEl = if (chosen.element.isClickable) chosen.element else (chosen.pairedSwitch ?: chosen.element)
+        val decision = dummyDecision(
+            action = LlmDecision.ACTION_CLICK_INDEX,
+            index = targetEl.index,
+            message = "Click '${targetEl.label ?: query}'"
+        )
+        return executeWithSafety(decision, "find_on_screen($query,click)->idx=${targetEl.index}") {
+            actionPerformer.clickElementByIndex(targetEl.index)
+        }
+    }
+
+    private fun hasActionableMatch(matches: List<ScreenSearchMatch>, action: String): Boolean {
+        if (matches.isEmpty()) return false
+        return when (action) {
+            "toggle_off" -> matches.any { it.pairedSwitch?.isChecked == true }
+            "toggle_on" -> matches.any { it.pairedSwitch?.isChecked == false }
+            else -> true
+        }
+    }
+
+    private fun pickMatchForAction(matches: List<ScreenSearchMatch>, action: String): ScreenSearchMatch = when (action) {
+        "toggle_off" -> matches.firstOrNull { it.pairedSwitch?.isChecked == true } ?: matches.first()
+        "toggle_on" -> matches.firstOrNull { it.pairedSwitch?.isChecked == false } ?: matches.first()
+        else -> matches.first()
+    }
+
+    private fun formatPositionHint(xPct: Int, yPct: Int): String {
+        val v = when {
+            yPct < 33 -> "top"
+            yPct < 67 -> "middle"
+            else -> "bottom"
+        }
+        val h = when {
+            xPct < 35 -> "left"
+            xPct < 65 -> "center"
+            else -> "right"
+        }
+        return "$v-$h"
+    }
+
+    private fun snapshotFingerprint(snapshot: ScreenSnapshot): String {
+        val body = snapshot.compactElements.joinToString("|") { el ->
+            "${el.shortType}:${el.label.orEmpty()}:${el.bounds.centerY}:${el.isChecked}"
+        }
+        return "${snapshot.packageName.orEmpty()}:${snapshot.windowTitle.orEmpty()}#$body"
     }
 
     private suspend fun ensureBubbleModeIfPhoneAction(toolName: String) {
@@ -377,6 +744,9 @@ class LiveToolExecutor(
     ): Map<String, Any?> {
         if (!isAccessibilityConnected()) {
             return errorResult("Accessibility service is disconnected.")
+        }
+        if (isTaskRunning()) {
+            return errorResult("An autonomous task is currently running. Call stop_phone_task first before direct screen actions.")
         }
         val snapshot = perceiver.latestSnapshot() ?: perceiver.captureScreen()
         val safety = SensitiveActionPolicy.evaluate(decision, snapshot)
@@ -405,7 +775,7 @@ class LiveToolExecutor(
                 "message" to res.message
             )
         }
-        awaitUiSettled(400L)
+        awaitUiSettled(240L)
         val after = perceiver.captureScreen()
         val (w, h) = actionPerformer.screenDimensions()
         return linkedMapOf(

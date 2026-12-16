@@ -104,6 +104,7 @@ class AgentLoopController(
     private val isOverlayVisibleProvider: () -> Boolean = { false },
     private val onTaskOutcome: (AgentLoopPhase) -> Unit = {},
     private val onSpeakTaskUpdate: (String) -> Unit = {},
+    private val isLiveScreenSharingProvider: () -> Boolean = { false },
     private val awaitUiSettled: suspend (maxWaitMs: Long) -> Unit = { maxWait ->
         delay(minOf(DEFAULT_STEP_SETTLE_MS, maxWait).milliseconds)
     },
@@ -284,7 +285,7 @@ class AgentLoopController(
                     break
                 }
 
-                val screenshotBase64 = if (settings.sendScreenshots) {
+                val screenshotBase64 = if (settings.sendScreenshots || isLiveScreenSharingProvider()) {
                     perceiver.captureScreenshotBase64()
                 } else {
                     null

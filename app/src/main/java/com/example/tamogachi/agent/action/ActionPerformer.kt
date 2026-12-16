@@ -59,4 +59,13 @@ interface ActionPerformer {
         steps: Int = 2
     ): ActionResult =
         ActionResult(false, "ADJUST_VOLUME", "Volume control not implemented.")
+
+    suspend fun clickByText(query: String): ActionResult =
+        ActionResult(false, "CLICK_TEXT", "Text click not implemented.")
+
+    suspend fun typeTextAndSubmit(text: String, submit: Boolean = false): ActionResult =
+        if (!submit) typeText(text) else typeText(text)
+
+    suspend fun submitOrPressEnter(): ActionResult =
+        ActionResult(false, "PRESS_ENTER", "IME submit not implemented.")
 }

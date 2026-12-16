@@ -6,7 +6,9 @@ import android.graphics.Rect
 import android.os.Build
 import android.util.Base64
 import android.view.Display
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.example.tamogachi.agent.model.ElementBounds
 import com.example.tamogachi.agent.model.PerceptionStatus
 import com.example.tamogachi.agent.model.ScreenSnapshot
@@ -24,15 +26,13 @@ import kotlin.time.Duration.Companion.milliseconds
 /**
  * Android AccessibilityService-backed implementation of [ScreenPerceiver].
  *
- * How Android Accessibility perception works:
- * - `service.rootInActiveWindow` returns the root [AccessibilityNodeInfo] of the
- *   currently focused app window.
- * - Some screens (lock screen, FLAG_SECURE banking/DRM screens, transitional
- *   animations) return `null` or throw `SecurityException`/`IllegalStateException`.
- *   We catch and report these cleanly via [PerceptionStatus].
+ * Inspects BOTH `service.rootInActiveWindow` AND floating application/system popup windows
+ * (`service.windows`) so autocomplete dropdowns, spinners, dialogs, and date pickers are captured
+ * with clickable indices, while excluding our own floating bubble overlay window.
  */
 class AccessibilityScreenPerceiver(
     private val serviceProvider: () -> AccessibilityService?,
+    private val ownPackageName: String = "com.example.tamogachi",
     private val withHiddenOverlayForScreenshot: suspend (suspend () -> AccessibilityService.ScreenshotResult?) -> AccessibilityService.ScreenshotResult? = { it() }
 ) : ScreenPerceiver {
 
@@ -122,6 +122,7 @@ class AccessibilityScreenPerceiver(
 
         val packageName = root.packageName?.toString()
         val rawNodes = mutableListOf<RawNode<AccessibilityNodeInfo>>()
+        val extraRoots = collectAdditionalWindowRoots(service, root)
 
         try {
             traverseNode(
@@ -129,6 +130,13 @@ class AccessibilityScreenPerceiver(
                 depth = 0,
                 out = rawNodes
             )
+            for (popupRoot in extraRoots) {
+                traverseNode(
+                    node = popupRoot,
+                    depth = 1,
+                    out = rawNodes
+                )
+            }
         } catch (e: Exception) {
             PetLogger.e("Error traversing accessibility tree", e)
             val snapshot = ScreenSnapshot(
@@ -218,6 +226,36 @@ class AccessibilityScreenPerceiver(
         }
     }
 
+    /**
+     * Collects additional visible app/dialog/dropdown windows from `service.windows`
+     * (ordered topmost layer first) so popup lists and autocomplete stops are visible.
+     */
+    private fun collectAdditionalWindowRoots(
+        service: AccessibilityService,
+        activeRoot: AccessibilityNodeInfo
+    ): List<AccessibilityNodeInfo> {
+        val windows = runCatching { service.windows }.getOrNull() ?: return emptyList()
+        val activeWindowId = activeRoot.windowId
+        val activePkg = activeRoot.packageName?.toString()
+        val candidates = windows
+            .filter { win ->
+                win.id != activeWindowId &&
+                    (win.type == AccessibilityWindowInfo.TYPE_APPLICATION ||
+                        win.type == AccessibilityWindowInfo.TYPE_SYSTEM)
+            }
+            .sortedByDescending { it.layer }
+
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        for (win in candidates) {
+            val winRoot = runCatching { win.root }.getOrNull() ?: continue
+            val winPkg = winRoot.packageName?.toString()
+            // Skip PetAgent's own overlay bubble window when inspecting third-party apps.
+            if (winPkg == ownPackageName && activePkg != ownPackageName) continue
+            roots.add(winRoot)
+        }
+        return roots
+    }
+
     private fun readIsChecked(node: AccessibilityNodeInfo): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
             node.checked == AccessibilityNodeInfo.CHECKED_STATE_TRUE
@@ -290,13 +328,14 @@ class AccessibilityScreenPerceiver(
         var hardwareBitmap: Bitmap? = null
         var softwareBitmap: Bitmap? = null
         var scaledBitmap: Bitmap? = null
+        var annotatedBitmap: Bitmap? = null
         return try {
             hardwareBitmap = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
                 ?: return null
             softwareBitmap = hardwareBitmap.copy(Bitmap.Config.ARGB_8888, false)
                 ?: return null
 
-            val targetBitmap = if (softwareBitmap.width > MAX_SCREENSHOT_WIDTH_PX) {
+            val baseBitmap = if (softwareBitmap.width > MAX_SCREENSHOT_WIDTH_PX) {
                 val ratio = MAX_SCREENSHOT_WIDTH_PX.toFloat() / softwareBitmap.width.toFloat()
                 val newH = (softwareBitmap.height * ratio).roundToInt().coerceAtLeast(1)
                 scaledBitmap = Bitmap.createScaledBitmap(
@@ -310,13 +349,24 @@ class AccessibilityScreenPerceiver(
                 softwareBitmap
             }
 
+            val (displayW, displayH) = resolveDisplaySize()
+            annotatedBitmap = ScreenAnnotator.annotateCopy(
+                source = baseBitmap,
+                snapshot = lastSnapshot,
+                displayWidthPx = displayW,
+                displayHeightPx = displayH
+            )
+
             val out = ByteArrayOutputStream()
-            targetBitmap.compress(Bitmap.CompressFormat.JPEG, SCREENSHOT_JPEG_QUALITY, out)
+            annotatedBitmap.compress(Bitmap.CompressFormat.JPEG, SCREENSHOT_JPEG_QUALITY, out)
             Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
         } catch (e: Throwable) {
             PetLogger.w("Failed encoding screenshot to JPEG", e)
             null
         } finally {
+            if (annotatedBitmap !== scaledBitmap && annotatedBitmap !== softwareBitmap) {
+                annotatedBitmap?.recycle()
+            }
             scaledBitmap?.recycle()
             softwareBitmap?.recycle()
             hardwareBitmap?.recycle()
@@ -324,11 +374,25 @@ class AccessibilityScreenPerceiver(
         }
     }
 
+    private fun resolveDisplaySize(): Pair<Int, Int> {
+        val service = serviceProvider()
+        if (service != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = runCatching {
+                service.getSystemService(WindowManager::class.java)?.currentWindowMetrics?.bounds
+            }.getOrNull()
+            if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                return bounds.width() to bounds.height()
+            }
+        }
+        val dm = service?.resources?.displayMetrics
+        return (dm?.widthPixels ?: 1080) to (dm?.heightPixels ?: 2340)
+    }
+
     private companion object {
         const val MAX_TREE_DEPTH = 64
         const val MAX_TRAVERSED_NODES = 1500
         const val SCREENSHOT_TIMEOUT_MS = 3000L
-        const val MAX_SCREENSHOT_WIDTH_PX = 540
-        const val SCREENSHOT_JPEG_QUALITY = 60
+        const val MAX_SCREENSHOT_WIDTH_PX = 720
+        const val SCREENSHOT_JPEG_QUALITY = 72
     }
 }

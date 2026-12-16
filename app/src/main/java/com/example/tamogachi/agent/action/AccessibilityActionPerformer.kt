@@ -3,6 +3,8 @@ package com.example.tamogachi.agent.action
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -16,10 +18,13 @@ import android.os.Looper
 import android.provider.Settings
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.example.tamogachi.agent.model.ActionResult
 import com.example.tamogachi.agent.perception.AccessibilityScreenPerceiver
+import com.example.tamogachi.agent.perception.ElementTextMatcher
 import com.example.tamogachi.agent.perception.ScreenTreeBuilder
 import com.example.tamogachi.agent.util.PetLogger
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
@@ -90,6 +95,120 @@ object ScreenGestureGeometry {
             else -> null
         }
     }
+
+    /**
+     * Identifies horizontal pagers/carousels (e.g., YouTube's `view_pager` or tab rows) so
+     * vertical scroll requests do not accidentally swipe sideways between app tabs.
+     */
+    fun isLikelyHorizontalContainer(
+        className: String?,
+        viewId: String?,
+        rowCount: Int?,
+        columnCount: Int?
+    ): Boolean {
+        val cls = className.orEmpty().lowercase()
+        val id = viewId.orEmpty().lowercase()
+        if (cls.contains("viewpager") ||
+            cls.contains("horizontalscrollview") ||
+            cls.contains("tablayout")
+        ) {
+            return true
+        }
+        if (id.contains("view_pager") ||
+            id.contains("viewpager") ||
+            id.contains("tab_layout") ||
+            id.contains("tablayout")
+        ) {
+            return true
+        }
+        if (rowCount != null && columnCount != null && rowCount <= 1 && columnCount > 1) {
+            return true
+        }
+        return false
+    }
+}
+
+/**
+ * Pure-Kotlin helper resolving friendly app names (including brand prefixes like
+ * "Google Play Store" -> "Play Store" / `com.android.vending` and space-collapsed
+ * forms like "playstore") to installed package names.
+ */
+object AppPackageResolver {
+
+    private val KNOWN_PACKAGE_ALIASES = mapOf(
+        "playstore" to "com.android.vending",
+        "googleplaystore" to "com.android.vending",
+        "googleplay" to "com.android.vending",
+        "play store" to "com.android.vending",
+        "youtube" to "com.google.android.youtube",
+        "settings" to "com.android.settings",
+        "chrome" to "com.android.chrome"
+    )
+
+    fun resolvePackage(input: String, installedLabelsToPackages: List<Pair<String, String>>): String {
+        val trimmed = input.trim()
+        if (trimmed.isEmpty()) return trimmed
+        if (trimmed.contains('.') && !trimmed.contains(' ')) return trimmed
+
+        val qLower = trimmed.lowercase()
+        val qStripped = stripBrandPrefix(qLower)
+        val qCompact = collapseAlphaNum(qLower)
+        val qStrippedCompact = collapseAlphaNum(qStripped)
+
+        // 1. Exact case-insensitive label match
+        installedLabelsToPackages.firstOrNull { (label, _) ->
+            label.trim().equals(trimmed, ignoreCase = true)
+        }?.let { return it.second }
+
+        // 2. Space/symbol-collapsed match (e.g. "playstore" == "Play Store")
+        installedLabelsToPackages.firstOrNull { (label, _) ->
+            val lc = collapseAlphaNum(label.lowercase())
+            lc.isNotEmpty() && (lc == qCompact || lc == qStrippedCompact)
+        }?.let { return it.second }
+
+        // 3. Partial label match ("Play Store" contains q or "Google Play Store" contains "Play Store")
+        installedLabelsToPackages
+            .filter { (label, _) ->
+                val lLower = label.trim().lowercase()
+                lLower.isNotEmpty() && (
+                    lLower.contains(qLower) ||
+                        (qStripped.length >= 3 && lLower.contains(qStripped)) ||
+                        (lLower.length >= 4 && qLower.contains(lLower))
+                    )
+            }
+            .sortedByDescending { (label, _) ->
+                val lLower = label.trim().lowercase()
+                when {
+                    lLower == qStripped -> 10_000
+                    lLower.startsWith(qStripped) -> 5_000 - lLower.length
+                    else -> lLower.length
+                }
+            }
+            .firstOrNull()
+            ?.let { return it.second }
+
+        // 4. Built-in fallback for common system/store apps
+        return KNOWN_PACKAGE_ALIASES[qLower]
+            ?: KNOWN_PACKAGE_ALIASES[qCompact]
+            ?: trimmed
+    }
+
+    private fun stripBrandPrefix(lower: String): String {
+        val prefixes = listOf("google ", "samsung ", "microsoft ", "android ")
+        for (p in prefixes) {
+            if (lower.startsWith(p) && lower.length > p.length + 2) {
+                return lower.removePrefix(p).trim()
+            }
+        }
+        return lower
+    }
+
+    private fun collapseAlphaNum(text: String): String =
+        buildString(text.length) {
+            for (ch in text) {
+                if (ch.isLetterOrDigit()) append(ch)
+            }
+        }
 }
 
 /**
@@ -251,16 +370,34 @@ class AccessibilityActionPerformer(
         }
     }
 
-    override suspend fun typeText(text: String): ActionResult {
-        val actionName = "TYPE_TEXT"
+    override suspend fun typeText(text: String): ActionResult =
+        typeTextAndSubmit(text = text, submit = false)
+
+    override suspend fun typeTextAndSubmit(text: String, submit: Boolean): ActionResult {
+        val actionName = if (submit) "TYPE_AND_SUBMIT" else "TYPE_TEXT"
         val service = serviceProvider()
             ?: return fail(actionName, "Accessibility service is not connected.")
 
-        val focusedNode = findFocusedEditableNode(service)
-            ?: return fail(
+        var focusedNode = findFocusedEditableNode(service)
+        if (focusedNode == null) {
+            val fresh = perceiver.captureScreen()
+            val editableIdx = fresh.compactElements.firstOrNull { it.isEditable && it.isEnabled }?.index
+            if (editableIdx != null) {
+                val candidate = perceiver.getNodeForCompactIndex(editableIdx)
+                if (candidate != null) {
+                    runCatching { candidate.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+                    runCatching { candidate.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+                    delay(120.milliseconds)
+                    focusedNode = findFocusedEditableNode(service) ?: candidate
+                }
+            }
+        }
+        if (focusedNode == null) {
+            return fail(
                 actionName,
                 "No focused input field found. Tap an editable field first, then retry."
             )
+        }
 
         val isPassword = ScreenTreeBuilder.isPasswordField(
             isPasswordFlag = focusedNode.isPassword,
@@ -271,26 +408,74 @@ class AccessibilityActionPerformer(
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
 
-        val ok = runCatching {
+        var ok = runCatching {
             focusedNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         }.getOrElse { e ->
             PetLogger.e("ACTION_SET_TEXT failed with exception", e)
-            return fail(actionName, "Error typing into focused field: ${e.message}")
+            false
+        }
+
+        // Clipboard paste fallback for non-standard editors when SET_TEXT is declined.
+        if (!ok && !isPassword) {
+            ok = runCatching {
+                val cm = appContext.getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText("PetAgent", text))
+                focusedNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            }.getOrDefault(false)
+        }
+
+        if (!ok) {
+            val targetDesc = focusedNode.viewIdResourceName?.substringAfterLast('/')
+                ?: focusedNode.className?.toString()?.substringAfterLast('.')
+                ?: "focused field"
+            return fail(
+                actionName,
+                "Focused node ($targetDesc) rejected ACTION_SET_TEXT (isEditable=${focusedNode.isEditable})."
+            )
+        }
+
+        // Give TextWatchers / autocomplete suggestions time to populate.
+        delay(140.milliseconds)
+
+        var submitNote = ""
+        if (submit) {
+            val submitted = performImeSubmit(service, focusedNode)
+            submitNote = if (submitted) " and submitted." else " (IME submit unavailable)."
         }
 
         val targetDesc = focusedNode.viewIdResourceName?.substringAfterLast('/')
             ?: focusedNode.className?.toString()?.substringAfterLast('.')
             ?: "focused field"
         val textPreview = if (isPassword) "[REDACTED]" else "\"${text.take(40)}\""
+        return succeed(actionName, "Set text $textPreview (${text.length} chars) on $targetDesc$submitNote")
+    }
 
+    override suspend fun submitOrPressEnter(): ActionResult {
+        val actionName = "PRESS_ENTER"
+        val service = serviceProvider()
+            ?: return fail(actionName, "Accessibility service is not connected.")
+        val focused = findFocusedEditableNode(service)
+        val ok = performImeSubmit(service, focused)
         return if (ok) {
-            succeed(actionName, "Set text $textPreview (${text.length} chars) on $targetDesc.")
+            succeed(actionName, "Pressed Enter / IME submit action.")
         } else {
-            fail(
-                actionName,
-                "Focused node ($targetDesc) rejected ACTION_SET_TEXT (isEditable=${focusedNode.isEditable})."
-            )
+            fail(actionName, "No active IME action or keyboard Enter button found.")
         }
+    }
+
+    override suspend fun clickByText(query: String): ActionResult {
+        val clean = query.trim()
+        val actionName = "CLICK_TEXT($clean)"
+        if (clean.isEmpty()) {
+            return fail(actionName, "Target text query cannot be blank.")
+        }
+        val fresh = perceiver.captureScreen()
+        val match = ElementTextMatcher.findBestMatch(fresh.compactElements, clean)
+            ?: return fail(
+                actionName,
+                "No visible element matching '$clean' found across active windows (${fresh.compactElements.size} elements)."
+            )
+        return clickElementByIndex(match.index)
     }
 
     override suspend fun scrollForward(): ActionResult =
@@ -319,9 +504,27 @@ class AccessibilityActionPerformer(
             return fail(actionName, "No scrollable container found in the active window.")
         }
 
+        // Filter out horizontal pagers (e.g. YouTube Home/Shorts/Subs ViewPager) so vertical
+        // scrollForward/scrollBackward never switches tabs sideways.
+        val verticalCandidates = candidates.filterNot { (node, _) ->
+            val col = runCatching { node.collectionInfo }.getOrNull()
+            ScreenGestureGeometry.isLikelyHorizontalContainer(
+                className = node.className?.toString(),
+                viewId = node.viewIdResourceName,
+                rowCount = col?.rowCount,
+                columnCount = col?.columnCount
+            )
+        }
+        if (verticalCandidates.isEmpty()) {
+            return fail(
+                actionName,
+                "No vertical scrollable container found (${candidates.size} horizontal container(s) skipped)."
+            )
+        }
+
         // Prefer nodes that explicitly advertise the requested scroll action,
-        // breaking ties by largest visible area so main content beats small carousels.
-        val sorted = candidates.sortedWith(
+        // breaking ties by largest visible area so main feeds beat compact inner widgets.
+        val sorted = verticalCandidates.sortedWith(
             compareByDescending<Pair<AccessibilityNodeInfo, Long>> { (node, _) ->
                 node.actionList.any { it.id == accessibilityAction }
             }.thenByDescending { (_, area) -> area }
@@ -339,7 +542,7 @@ class AccessibilityActionPerformer(
 
         return fail(
             actionName,
-            "Found ${candidates.size} scrollable node(s), but none accepted $actionName (may already be at the end)."
+            "Found ${verticalCandidates.size} vertical scrollable node(s), but none accepted $actionName (may already be at the end)."
         )
     }
 
@@ -578,14 +781,12 @@ class AccessibilityActionPerformer(
             @Suppress("DEPRECATION")
             pm.queryIntentActivities(queryIntent, 0)
         }
-        val lower = input.lowercase()
-        val exact = candidates.firstOrNull {
-            it.loadLabel(pm).toString().trim().equals(input, ignoreCase = true)
+        val labelsToPackages = candidates.mapNotNull { info ->
+            val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
+            val label = info.loadLabel(pm).toString()
+            label to pkg
         }
-        val partial = exact ?: candidates.firstOrNull {
-            it.loadLabel(pm).toString().trim().lowercase().contains(lower)
-        }
-        return partial?.activityInfo?.packageName ?: input
+        return AppPackageResolver.resolvePackage(input, labelsToPackages)
     }
 
     private fun isPackageInstalled(pm: PackageManager, packageName: String): Boolean {
@@ -616,8 +817,70 @@ class AccessibilityActionPerformer(
         }
 
         return findNodeRecursive(root, depth = 0) { it.isFocused && it.isEditable }
+            ?: findNodeRecursive(root, depth = 0) { it.isFocused }
             ?: serviceFocus
             ?: rootFocus
+    }
+
+    private suspend fun performImeSubmit(
+        service: AccessibilityService,
+        focusedNode: AccessibilityNodeInfo?
+    ): Boolean {
+        if (focusedNode != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val actionOk = runCatching {
+                focusedNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            }.getOrDefault(false)
+            if (actionOk) return true
+        }
+
+        // Fallback: inspect open TYPE_INPUT_METHOD keyboard window and tap Enter / Search / Go / Done key.
+        val imeRoot = runCatching {
+            service.windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }?.root
+        }.getOrNull() ?: return false
+
+        val keywords = listOf("search", "enter", "return", "done", "go", "send", "submit", "next")
+        val keyNodes = mutableListOf<AccessibilityNodeInfo>()
+        collectAllNodes(imeRoot, 0, keyNodes)
+
+        val namedKey = keyNodes.firstOrNull { node ->
+            if (!node.isVisibleToUser) return@firstOrNull false
+            val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
+            val txt = node.text?.toString()?.lowercase().orEmpty()
+            keywords.any { kw -> desc == kw || txt == kw || desc.contains(kw) }
+        }
+        val targetNode = namedKey ?: keyNodes
+            .filter { it.isVisibleToUser && it.isClickable }
+            .maxByOrNull { node ->
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                r.centerX().toLong() + r.centerY().toLong()
+            }
+            ?: return false
+
+        val r = Rect()
+        targetNode.getBoundsInScreen(r)
+        if (r.isEmpty) return false
+        return dispatchStroke(
+            service = service,
+            path = Path().apply {
+                moveTo(r.exactCenterX(), r.exactCenterY())
+                lineTo(r.exactCenterX() + 0.5f, r.exactCenterY() + 0.5f)
+            },
+            durationMs = TAP_DURATION_MS
+        )
+    }
+
+    private fun collectAllNodes(
+        node: AccessibilityNodeInfo,
+        depth: Int,
+        out: MutableList<AccessibilityNodeInfo>
+    ) {
+        if (depth > MAX_SEARCH_DEPTH || out.size >= 250) return
+        out.add(node)
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            collectAllNodes(child, depth + 1, out)
+        }
     }
 
     private fun findNodeRecursive(

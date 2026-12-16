@@ -39,6 +39,7 @@ object GeminiLiveProtocol {
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     const val INPUT_AUDIO_MIME_TYPE = "audio/pcm;rate=16000"
     const val INPUT_VIDEO_MIME_TYPE = "image/jpeg"
+    const val DEFAULT_LIVE_MAX_OUTPUT_TOKENS = 512
 
     fun normalizeModelResource(modelName: String): String {
         val clean = modelName.trim().ifEmpty { "gemini-4-live" }
@@ -65,6 +66,7 @@ object GeminiLiveProtocol {
             "model" to normalizeModelResource(modelName),
             "generationConfig" to linkedMapOf(
                 "responseModalities" to listOf("AUDIO"),
+                "maxOutputTokens" to DEFAULT_LIVE_MAX_OUTPUT_TOKENS,
                 "speechConfig" to linkedMapOf(
                     "voiceConfig" to linkedMapOf(
                         "prebuiltVoiceConfig" to linkedMapOf(

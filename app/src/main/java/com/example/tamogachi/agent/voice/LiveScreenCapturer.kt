@@ -117,6 +117,7 @@ class LiveScreenCapturer(
     private val captureAccessibilityBitmapProvider: suspend (maxWidthPx: Int) -> AccessibilityCaptureOutcome = {
         AccessibilityCaptureOutcome.Failed("Accessibility capture unavailable")
     },
+    private val annotateFrame: (Bitmap) -> Bitmap = { it },
     private val onScreenFrameBase64: (base64Jpeg: String) -> Unit,
     private val onPausedStateChanged: (pausedReason: String?) -> Unit,
     private val onProjectionStopped: (reason: String?) -> Unit
@@ -384,14 +385,23 @@ class LiveScreenCapturer(
             lastLumaGrid = grid
             lastFrameSentMs.set(System.currentTimeMillis())
 
-            val jpegStream = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, jpegStream)
-            val base64 = Base64.encodeToString(jpegStream.toByteArray(), Base64.NO_WRAP)
-            onScreenFrameBase64(base64)
+            val outbound = runCatching { annotateFrame(bitmap) }.getOrDefault(bitmap)
+            try {
+                val jpegStream = ByteArrayOutputStream()
+                outbound.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, jpegStream)
+                val base64 = Base64.encodeToString(jpegStream.toByteArray(), Base64.NO_WRAP)
+                onScreenFrameBase64(base64)
 
-            val count = sentFrameCount.incrementAndGet()
-            if (count == 1L || count % 15L == 0L) {
-                PetLogger.d("LiveScreenCapturer sent frame #$count (${w}x$h, ${jpegStream.size() / 1024} KB, diff=$diff)")
+                val count = sentFrameCount.incrementAndGet()
+                if (count == 1L || count % 15L == 0L) {
+                    PetLogger.d(
+                        "LiveScreenCapturer sent frame #$count (${outbound.width}x${outbound.height}, ${jpegStream.size() / 1024} KB, diff=$diff)"
+                    )
+                }
+            } finally {
+                if (outbound !== bitmap) {
+                    runCatching { outbound.recycle() }
+                }
             }
         } catch (_: CancellationException) {
             // Expected on stop
@@ -434,8 +444,8 @@ class LiveScreenCapturer(
     }
 
     companion object {
-        private const val MAX_CAPTURE_WIDTH_PX = 540
-        private const val JPEG_QUALITY = 62
+        private const val MAX_CAPTURE_WIDTH_PX = 720
+        private const val JPEG_QUALITY = 72
         private const val MIN_FRAME_INTERVAL_MS = 950L
         private const val PERIODIC_CHECK_MS = 1_000L
         private const val MAX_STATIC_HEARTBEAT_MS = 18_000L

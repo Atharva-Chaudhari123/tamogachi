@@ -635,6 +635,7 @@ class FloatingOverlayManager(
                 val voice = voiceStateFlow.value
                 val hasActiveWork = loopStateFlow.value.isRunning ||
                     voice.isSpeaking ||
+                    voice.isScreenSharing ||
                     voice.activeToolName != null ||
                     voice.isRouting ||
                     voice.livePhase == LiveSessionPhase.CONNECTING ||
