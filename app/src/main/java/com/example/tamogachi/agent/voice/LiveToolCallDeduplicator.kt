@@ -150,6 +150,7 @@ class LiveToolCallDeduplicator(
             LiveToolDeclarations.TOOL_ADJUST_VOLUME,
             LiveToolDeclarations.TOOL_FIND_ON_SCREEN,
             LiveToolDeclarations.TOOL_GET_SCREEN_STATE,
+            LiveToolDeclarations.TOOL_WAIT_FOR_UI,
             LiveToolDeclarations.TOOL_GET_PET_STATUS -> REPEATABLE_BURST_COOLDOWN_MS
 
             else -> STATEFUL_ACTION_COOLDOWN_MS

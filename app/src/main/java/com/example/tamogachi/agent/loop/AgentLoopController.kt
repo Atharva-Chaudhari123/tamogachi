@@ -538,7 +538,15 @@ class AgentLoopController(
                         statusMessage = "Waiting for screen update..."
                     )
                 }
-                awaitUiSettled(stepSettleDelayMs)
+                val settleMs = if (
+                    decision.action == LlmDecision.ACTION_TYPE_TEXT ||
+                    decision.action == LlmDecision.ACTION_OPEN_APP
+                ) {
+                    maxOf(stepSettleDelayMs, 1150L)
+                } else {
+                    stepSettleDelayMs
+                }
+                awaitUiSettled(settleMs)
             }
         } catch (ce: CancellationException) {
             finalPhase = AgentLoopPhase.STOPPED

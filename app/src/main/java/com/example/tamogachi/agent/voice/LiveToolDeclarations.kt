@@ -14,6 +14,7 @@ object LiveToolDeclarations {
     const val TOOL_START_SCREEN_SHARE = "start_screen_share"
     const val TOOL_STOP_SCREEN_SHARE = "stop_screen_share"
     const val TOOL_GET_SCREEN_STATE = "get_screen_state"
+    const val TOOL_WAIT_FOR_UI = "wait_for_ui"
     const val TOOL_OPEN_APP = "open_app"
     const val TOOL_OPEN_SETTINGS_PANEL = "open_settings_panel"
     const val TOOL_PRESS_BACK = "press_back"
@@ -57,7 +58,15 @@ object LiveToolDeclarations {
         ),
         declaration(
             name = TOOL_GET_SCREEN_STATE,
-            description = "Read the active screen package, window title, screen pixel resolution, and compact indexed interactive UI elements (passwords are always redacted)."
+            description = "Read the active screen package, window title, snapshot_id, screen pixel resolution, and compact indexed interactive UI elements across active windows/popups (passwords are always redacted)."
+        ),
+        declaration(
+            name = TOOL_WAIT_FOR_UI,
+            description = "Wait briefly for server-fetched autocomplete stops, search results, spinners, or dynamic media transitions to finish loading, waking immediately when screen content changes, and return the refreshed UI tree.",
+            properties = mapOf(
+                "wait_ms" to prop("INTEGER", "Max milliseconds to wait (400..4000, default 1500)."),
+                "reason" to prop("STRING", "Optional short reason (e.g., 'waiting for bus stops').")
+            )
         ),
         declaration(
             name = TOOL_OPEN_APP,
@@ -100,9 +109,11 @@ object LiveToolDeclarations {
         ),
         declaration(
             name = TOOL_CLICK_ELEMENT,
-            description = "Click an interactive UI element by its compact index from get_screen_state (falls back to coordinate tap if needed).",
+            description = "Click an interactive UI element by its compact index from the latest screen tree (falls back to coordinate tap or expected_label re-match if dynamic updates shifted indices).",
             properties = mapOf(
-                "index" to prop("INTEGER", "Zero-based compact element index.")
+                "index" to prop("INTEGER", "Zero-based compact element index."),
+                "expected_label" to prop("STRING", "Recommended on dynamic UIs: exact/partial label shown at that index so PetAgent re-locates it safely if indices shifted."),
+                "snapshot_id" to prop("INTEGER", "Optional snapshot_id from get_screen_state / screen_compact_after.")
             ),
             required = listOf("index")
         ),

@@ -13,7 +13,9 @@ import com.example.tamogachi.agent.perception.ScreenPerceiver
 import com.example.tamogachi.agent.perception.ScreenSearchMatch
 import com.example.tamogachi.agent.pet.PetStats
 import com.example.tamogachi.agent.safety.SensitiveActionPolicy
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * Executes `toolCall` requests received from the Gemini Live WebSocket against PetAgent's
@@ -45,9 +47,12 @@ class LiveToolExecutor(
     private val onLogToolEvent: (success: Boolean, message: String) -> Unit
 ) {
 
+    private val recentSnapshots = ArrayDeque<ScreenSnapshot>()
+
     suspend fun execute(call: LiveFunctionCall): LiveToolResponseItem {
         if (call.name != LiveToolDeclarations.TOOL_CONTINUOUS_SCROLL &&
             call.name != LiveToolDeclarations.TOOL_GET_PET_STATUS &&
+            call.name != LiveToolDeclarations.TOOL_WAIT_FOR_UI &&
             call.name != LiveToolDeclarations.TOOL_START_SCREEN_SHARE &&
             call.name != LiveToolDeclarations.TOOL_STOP_SCREEN_SHARE
         ) {
@@ -175,11 +180,13 @@ class LiveToolExecutor(
 
             LiveToolDeclarations.TOOL_GET_SCREEN_STATE -> {
                 val snapshot = perceiver.captureScreen()
+                rememberPresentedSnapshot(snapshot)
                 val ok = snapshot.status == PerceptionStatus.SUCCESS
                 val (w, h) = actionPerformer.screenDimensions()
                 onLogToolEvent(ok, "Live tool get_screen_state() -> ${snapshot.status.name}")
                 linkedMapOf<String, Any?>(
                     "success" to ok,
+                    "snapshot_id" to snapshot.snapshotId,
                     "status" to snapshot.status.name,
                     "package_name" to (snapshot.packageName ?: ""),
                     "window_title" to (snapshot.windowTitle ?: ""),
@@ -188,6 +195,46 @@ class LiveToolExecutor(
                     "screen_compact" to snapshot.toCompactString(),
                     "note" to (snapshot.note ?: "")
                 )
+            }
+
+            LiveToolDeclarations.TOOL_WAIT_FOR_UI -> {
+                if (!isAccessibilityConnected()) {
+                    errorResult("Accessibility service is disconnected.")
+                } else {
+                    val waitMs = ((call.args["wait_ms"] as? Number)?.toLong() ?: 1_500L)
+                        .coerceIn(400L, 4_000L)
+                    val reason = (call.args["reason"] as? String)?.trim().orEmpty()
+                    val before = perceiver.captureScreen()
+                    val beforeFp = snapshotFingerprint(before)
+                    val settled = awaitDynamicResults(
+                        baseline = before,
+                        queryHint = null,
+                        maxWaitMs = waitMs,
+                        requireChange = true
+                    )
+                    rememberPresentedSnapshot(settled)
+                    val changed = snapshotFingerprint(settled) != beforeFp
+                    val (w, h) = actionPerformer.screenDimensions()
+                    onLogToolEvent(
+                        true,
+                        "Live tool wait_for_ui(${waitMs}ms${if (reason.isNotEmpty()) ", $reason" else ""}) -> changed=$changed"
+                    )
+                    linkedMapOf<String, Any?>(
+                        "success" to true,
+                        "changed" to changed,
+                        "snapshot_id" to settled.snapshotId,
+                        "package_name" to (settled.packageName ?: ""),
+                        "window_title" to (settled.windowTitle ?: ""),
+                        "screen_width" to w,
+                        "screen_height" to h,
+                        "screen_compact_after" to settled.toCompactString(),
+                        "message" to if (changed) {
+                            "Screen updated; refreshed UI elements returned."
+                        } else {
+                            "Screen remained unchanged after ${waitMs}ms."
+                        }
+                    )
+                }
             }
 
             LiveToolDeclarations.TOOL_OPEN_APP -> {
@@ -200,7 +247,11 @@ class LiveToolExecutor(
                         packageName = pkg,
                         message = "Open app $pkg"
                     )
-                    executeWithSafety(decision, "open_app($pkg)") {
+                    executeWithSafety(
+                        decision = decision,
+                        summary = "open_app($pkg)",
+                        maxSettleWaitMs = 900L
+                    ) {
                         actionPerformer.openApp(pkg)
                     }
                 }
@@ -261,16 +312,26 @@ class LiveToolExecutor(
 
             LiveToolDeclarations.TOOL_CLICK_ELEMENT -> {
                 val idx = (call.args["index"] as? Number)?.toInt()
+                val explicitLabel = (call.args["expected_label"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                val snapshotId = (call.args["snapshot_id"] as? Number)?.toLong()
                 if (idx == null || idx < 0) {
                     errorResult("Invalid or missing element index.")
                 } else {
+                    val expectedLabel = explicitLabel ?: snapshotById(snapshotId)
+                        ?.compactElements
+                        ?.getOrNull(idx)
+                        ?.label
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+
                     val decision = dummyDecision(
                         action = LlmDecision.ACTION_CLICK_INDEX,
                         index = idx,
-                        message = "Click element [$idx]"
+                        message = if (expectedLabel != null) "Click [$idx] '$expectedLabel'" else "Click element [$idx]"
                     )
-                    executeWithSafety(decision, "click_element($idx)") {
-                        actionPerformer.clickElementByIndex(idx)
+                    val summaryLabel = expectedLabel?.let { ", '$it'" }.orEmpty()
+                    executeWithSafety(decision, "click_element($idx$summaryLabel)") {
+                        performSafeIndexClick(idx, expectedLabel)
                     }
                 }
             }
@@ -423,7 +484,12 @@ class LiveToolExecutor(
                         text = text,
                         message = "Type text (${text.length} chars)"
                     )
-                    executeWithSafety(decision, if (submit) "type_text(submit)" else "type_text") {
+                    executeWithSafety(
+                        decision = decision,
+                        summary = if (submit) "type_text(submit)" else "type_text",
+                        maxSettleWaitMs = if (!submit) 1_500L else 850L,
+                        typedAutocompleteQuery = if (!submit && text.trim().length in 2..40) text.trim() else null
+                    ) {
                         actionPerformer.typeTextAndSubmit(text, submit)
                     }
                 }
@@ -740,6 +806,8 @@ class LiveToolExecutor(
     private suspend fun executeWithSafety(
         decision: LlmDecision,
         summary: String,
+        maxSettleWaitMs: Long = 260L,
+        typedAutocompleteQuery: String? = null,
         perform: suspend () -> ActionResult
     ): Map<String, Any?> {
         if (!isAccessibilityConnected()) {
@@ -764,10 +832,18 @@ class LiveToolExecutor(
         }
         val res = perform()
         onLogToolEvent(res.success, "Live tool $summary -> ${res.message}")
-        return actionResultWithPostScreen(res)
+        return actionResultWithPostScreen(
+            res = res,
+            maxSettleWaitMs = maxSettleWaitMs,
+            typedAutocompleteQuery = typedAutocompleteQuery
+        )
     }
 
-    private suspend fun actionResultWithPostScreen(res: ActionResult): Map<String, Any?> {
+    private suspend fun actionResultWithPostScreen(
+        res: ActionResult,
+        maxSettleWaitMs: Long = 260L,
+        typedAutocompleteQuery: String? = null
+    ): Map<String, Any?> {
         if (!res.success || !isAccessibilityConnected()) {
             return linkedMapOf(
                 "success" to res.success,
@@ -775,18 +851,148 @@ class LiveToolExecutor(
                 "message" to res.message
             )
         }
-        awaitUiSettled(240L)
-        val after = perceiver.captureScreen()
+        awaitUiSettled(minOf(maxSettleWaitMs, 320L))
+        var after = perceiver.captureScreen()
+        if (typedAutocompleteQuery != null || hasLoadingIndicator(after)) {
+            val asyncBudget = maxOf(maxSettleWaitMs, if (hasLoadingIndicator(after)) 2_000L else 1_400L)
+            after = awaitDynamicResults(
+                baseline = after,
+                queryHint = typedAutocompleteQuery,
+                maxWaitMs = asyncBudget,
+                requireChange = typedAutocompleteQuery == null
+            )
+        }
+        rememberPresentedSnapshot(after)
         val (w, h) = actionPerformer.screenDimensions()
         return linkedMapOf(
             "success" to res.success,
             "action" to res.actionName,
             "message" to res.message,
+            "snapshot_id" to after.snapshotId,
             "package_name" to (after.packageName ?: ""),
             "screen_width" to w,
             "screen_height" to h,
             "screen_compact_after" to after.toCompactString()
         )
+    }
+
+    private suspend fun performSafeIndexClick(
+        idx: Int,
+        expectedLabel: String?
+    ): ActionResult {
+        val liveSnap = perceiver.captureScreen()
+        val liveEl = liveSnap.compactElements.getOrNull(idx)
+        val indexStillMatches = expectedLabel == null || labelsMatchForRebind(liveEl?.label, expectedLabel)
+        if (indexStillMatches && liveEl != null) {
+            val direct = actionPerformer.clickElementByIndex(idx)
+            if (direct.success || expectedLabel == null) return direct
+        }
+
+        if (expectedLabel != null) {
+            // Dynamic UI shift (e.g. YouTube thumbnail refresh or MSRTCN stop load): re-locate by label!
+            val matches = ElementTextMatcher.findAllMatches(liveSnap.compactElements, expectedLabel)
+            val best = matches.firstOrNull { it.element.isClickable } ?: matches.firstOrNull()
+            if (best != null) {
+                val targetEl = if (best.element.isClickable) best.element else (best.pairedSwitch ?: best.element)
+                val rebound = actionPerformer.clickElementByIndex(targetEl.index)
+                if (rebound.success) {
+                    return ActionResult(
+                        success = true,
+                        actionName = "CLICK_REBOUND($idx->${targetEl.index}:'$expectedLabel')",
+                        message = "Dynamic UI shifted [$idx]->[${targetEl.index}]; ${rebound.message}"
+                    )
+                }
+            }
+            val textClick = actionPerformer.clickByText(expectedLabel)
+            if (textClick.success) return textClick
+            return performVisualLocateAndTap(expectedLabel) ?: textClick
+        }
+
+        return actionPerformer.clickElementByIndex(idx)
+    }
+
+    private suspend fun awaitDynamicResults(
+        baseline: ScreenSnapshot,
+        queryHint: String?,
+        maxWaitMs: Long,
+        requireChange: Boolean
+    ): ScreenSnapshot {
+        if (!requireChange && queryHint != null && hasNonInputSuggestion(baseline, queryHint) && !hasLoadingIndicator(baseline)) {
+            return baseline
+        }
+        val startMs = System.currentTimeMillis()
+        val baselineFp = snapshotFingerprint(baseline)
+        var latest = baseline
+        val maxPasses = 5
+        for (pass in 0 until maxPasses) {
+            val remaining = maxWaitMs - (System.currentTimeMillis() - startMs)
+            if (remaining <= 60L) break
+            awaitUiSettled(minOf(remaining, 320L))
+            if (System.currentTimeMillis() - startMs < (pass + 1) * 140L) {
+                delay(120.milliseconds)
+            }
+            val candidate = perceiver.captureScreen()
+            latest = candidate
+            val loadingNow = hasLoadingIndicator(candidate)
+            if (queryHint != null && hasNonInputSuggestion(candidate, queryHint) && !loadingNow) {
+                return candidate
+            }
+            val changed = snapshotFingerprint(candidate) != baselineFp
+            if (changed && !loadingNow) {
+                return candidate
+            }
+        }
+        return latest
+    }
+
+    private fun hasLoadingIndicator(snapshot: ScreenSnapshot): Boolean =
+        snapshot.compactElements.any { el ->
+            val t = el.shortType.lowercase()
+            val lbl = el.label.orEmpty().lowercase()
+            t.contains("progressbar") ||
+                lbl == "loading" ||
+                lbl.contains("loading...") ||
+                lbl.contains("please wait") ||
+                lbl.contains("fetching") ||
+                lbl.contains("searching")
+        }
+
+    private fun hasNonInputSuggestion(snapshot: ScreenSnapshot, query: String): Boolean {
+        val tokens = query.trim().lowercase().split(Regex("\\s+")).filter { it.length >= 2 }
+        if (tokens.isEmpty()) return false
+        return snapshot.compactElements.any { el ->
+            if (el.isEditable) return@any false
+            val lbl = el.label.orEmpty().lowercase()
+            if (lbl.isEmpty()) return@any false
+            tokens.any { token -> lbl.contains(token) }
+        }
+    }
+
+    private fun labelsMatchForRebind(currentLabel: String?, expectedLabel: String): Boolean {
+        val curr = currentLabel?.trim()?.lowercase().orEmpty()
+        val exp = expectedLabel.trim().lowercase()
+        if (curr.isEmpty() || exp.isEmpty()) return false
+        return curr == exp || curr.contains(exp) || exp.contains(curr)
+    }
+
+    private fun rememberPresentedSnapshot(snapshot: ScreenSnapshot) {
+        if (snapshot.status != PerceptionStatus.SUCCESS) return
+        if (recentSnapshots.lastOrNull()?.snapshotId == snapshot.snapshotId) return
+        recentSnapshots.addLast(snapshot)
+        while (recentSnapshots.size > MAX_REMEMBERED_SNAPSHOTS) {
+            recentSnapshots.removeFirst()
+        }
+    }
+
+    private fun snapshotById(snapshotId: Long?): ScreenSnapshot? {
+        if (snapshotId != null) {
+            recentSnapshots.firstOrNull { it.snapshotId == snapshotId }?.let { return it }
+        }
+        return recentSnapshots.lastOrNull()
+    }
+
+    companion object {
+        private const val MAX_REMEMBERED_SNAPSHOTS = 6
     }
 
     private fun errorResult(msg: String): Map<String, Any?> = linkedMapOf(

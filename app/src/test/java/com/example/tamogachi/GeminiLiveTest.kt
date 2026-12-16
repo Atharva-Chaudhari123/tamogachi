@@ -873,4 +873,157 @@ class GeminiLiveTest {
             )
         )
     }
+
+    @Test
+    fun `type_text waits for delayed async stops and click_element rebinds shifted dynamic indices`() {
+        val waitDecl = LiveToolDeclarations.buildFunctionDeclarations()
+            .firstOrNull { it["name"] == LiveToolDeclarations.TOOL_WAIT_FOR_UI }
+        assertTrue("wait_for_ui tool should be declared", waitDecl != null)
+
+        fun el(
+            idx: Int,
+            type: String,
+            label: String,
+            editable: Boolean = false,
+            clickable: Boolean = !editable
+        ) = com.example.tamogachi.agent.model.CompactElement(
+            index = idx,
+            shortType = type,
+            viewIdShort = null,
+            label = label,
+            bounds = com.example.tamogachi.agent.model.ElementBounds(0, idx * 100, 400, idx * 100 + 80),
+            isClickable = clickable,
+            isEditable = editable,
+            isScrollable = false,
+            isFocused = editable,
+            isCheckable = false,
+            isChecked = false,
+            isEnabled = true,
+            isPassword = false
+        )
+
+        var captureCall = 0
+        var phase = "typing" // typing -> fetched -> shifted
+        val clickedIndices = mutableListOf<Int>()
+        val snapshots = listOf(
+            // Snapshot #1 (typing baseline before async stops arrive)
+            com.example.tamogachi.agent.model.ScreenSnapshot(
+                snapshotId = 101L,
+                timestampMs = 1L,
+                status = com.example.tamogachi.agent.model.PerceptionStatus.SUCCESS,
+                packageName = "com.itms_consumer.msrtc.msrtc",
+                windowTitle = "Search Stop",
+                compactElements = listOf(
+                    el(0, "EditText", "Nandurbar", editable = true),
+                    el(1, "ProgressBar", "Loading...", editable = false, clickable = false)
+                )
+            ),
+            // Snapshot #2 (server fetched bus stops!)
+            com.example.tamogachi.agent.model.ScreenSnapshot(
+                snapshotId = 102L,
+                timestampMs = 2L,
+                status = com.example.tamogachi.agent.model.PerceptionStatus.SUCCESS,
+                packageName = "com.itms_consumer.msrtc.msrtc",
+                windowTitle = "Search Stop",
+                compactElements = listOf(
+                    el(0, "EditText", "Nandurbar", editable = true),
+                    el(1, "TextView", "Nandurbar CBS"),
+                    el(2, "TextView", "Nandurbar Bus Stand")
+                )
+            ),
+            // Snapshot #3 (dynamic tree shift: banner inserted above, Nandurbar CBS shifted from [1] to [2]!)
+            com.example.tamogachi.agent.model.ScreenSnapshot(
+                snapshotId = 103L,
+                timestampMs = 3L,
+                status = com.example.tamogachi.agent.model.PerceptionStatus.SUCCESS,
+                packageName = "com.itms_consumer.msrtc.msrtc",
+                windowTitle = "Search Stop",
+                compactElements = listOf(
+                    el(0, "EditText", "Nandurbar", editable = true),
+                    el(1, "TextView", "Recent Ad Banner"),
+                    el(2, "TextView", "Nandurbar CBS"),
+                    el(3, "TextView", "Nandurbar Bus Stand")
+                )
+            )
+        )
+
+        val perceiver = object : com.example.tamogachi.agent.perception.ScreenPerceiver {
+            override fun captureScreen(): com.example.tamogachi.agent.model.ScreenSnapshot {
+                captureCall++
+                return when (phase) {
+                    "typing" -> {
+                        if (captureCall <= 2) snapshots[0] else snapshots[1]
+                    }
+                    "shifted" -> snapshots[2]
+                    else -> snapshots[1]
+                }
+            }
+            override fun latestSnapshot() = when (phase) {
+                "shifted" -> snapshots[2]
+                else -> snapshots[1]
+            }
+        }
+        val performer = object : com.example.tamogachi.agent.action.ActionPerformer {
+            override suspend fun performBack() = com.example.tamogachi.agent.model.ActionResult(true, "BACK", "ok")
+            override suspend fun performHome() = com.example.tamogachi.agent.model.ActionResult(true, "HOME", "ok")
+            override suspend fun performRecents() = com.example.tamogachi.agent.model.ActionResult(true, "RECENTS", "ok")
+            override suspend fun clickElementByIndex(index: Int): com.example.tamogachi.agent.model.ActionResult {
+                clickedIndices.add(index)
+                return com.example.tamogachi.agent.model.ActionResult(true, "CLICK($index)", "Clicked [$index]")
+            }
+            override suspend fun tapAt(x: Float, y: Float) = com.example.tamogachi.agent.model.ActionResult(true, "TAP", "ok")
+            override suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long) =
+                com.example.tamogachi.agent.model.ActionResult(true, "SWIPE", "ok")
+            override suspend fun typeText(text: String) = com.example.tamogachi.agent.model.ActionResult(true, "TYPE", "Typed")
+            override suspend fun typeTextAndSubmit(text: String, submit: Boolean) =
+                com.example.tamogachi.agent.model.ActionResult(true, "TYPE", "Typed '$text'")
+            override suspend fun scrollForward() = com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_F", "ok")
+            override suspend fun scrollBackward() = com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_B", "ok")
+            override suspend fun openApp(packageName: String) = com.example.tamogachi.agent.model.ActionResult(true, "OPEN", "ok")
+            override suspend fun openSettingsPanel(settingKey: String) = com.example.tamogachi.agent.model.ActionResult(true, "PANEL", "ok")
+        }
+
+        val executor = com.example.tamogachi.agent.voice.LiveToolExecutor(
+            perceiver = perceiver,
+            actionPerformer = performer,
+            isAccessibilityConnected = { true },
+            isOverlayVisible = { true },
+            isTaskRunning = { false },
+            petStatsProvider = { PetStats() },
+            onStartAutonomousGoal = { true },
+            onStopAutonomousGoal = {},
+            requestManualConfirmation = { _, _ -> true },
+            onLogToolEvent = { _, _ -> }
+        )
+
+        kotlinx.coroutines.runBlocking {
+            // 1. Typing "Nandurbar" (submit=false) waits past Loading... and returns the populated stops!
+            val typeRes = executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall(
+                    "type_nandurbar",
+                    LiveToolDeclarations.TOOL_TYPE_TEXT,
+                    mapOf("text" to "Nandurbar", "submit" to false)
+                )
+            )
+            @Suppress("UNCHECKED_CAST")
+            val typeOut = typeRes.response["output"] as Map<String, Any?>
+            val postScreen = typeOut["screen_compact_after"] as String
+            assertTrue("Async suggestions should appear in post-type screen: $postScreen", postScreen.contains("Nandurbar CBS"))
+            assertEquals(102L, typeOut["snapshot_id"])
+
+            // 2. Dynamic banner shifts Nandurbar CBS from [1] to [2], while Gemini still calls click_element(1, snapshot_id=102)
+            phase = "shifted"
+            val clickRes = executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall(
+                    "click_stop",
+                    LiveToolDeclarations.TOOL_CLICK_ELEMENT,
+                    mapOf("index" to 1, "snapshot_id" to 102)
+                )
+            )
+            @Suppress("UNCHECKED_CAST")
+            val clickOut = clickRes.response["output"] as Map<String, Any?>
+            assertEquals(true, clickOut["success"])
+            assertEquals("Should automatically rebind [1] -> [2] ('Nandurbar CBS'), never clicking Ad Banner [1]", listOf(2), clickedIndices)
+        }
+    }
 }

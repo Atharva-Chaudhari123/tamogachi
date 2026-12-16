@@ -654,14 +654,26 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     }
 
     private suspend fun awaitUiSettled(maxWaitMs: Long) {
-        val clampedWait = maxWaitMs.coerceIn(90L, 2500L)
+        val clampedWait = maxWaitMs.coerceIn(90L, 4000L)
+        val deadlineMs = System.currentTimeMillis() + clampedWait
         val sawChange = withTimeoutOrNull(clampedWait.milliseconds) {
             uiTransitionEvents.first()
             true
         } ?: false
-        if (sawChange) {
-            // Short animation settle debounce once the window transition event fires.
-            delay(100.milliseconds)
+        if (!sawChange) return
+
+        // Drain rapid follow-up layout bursts (e.g. dynamic image/feed or loading-to-list updates)
+        // until the UI is quiet for a short window or we reach the max wait budget.
+        val quietWindowMs = if (clampedWait <= 450L) 110L else 220L
+        while (true) {
+            val remainingMs = deadlineMs - System.currentTimeMillis()
+            if (remainingMs <= 0L) break
+            val waitSlice = minOf(quietWindowMs, remainingMs)
+            val gotAnother = withTimeoutOrNull(waitSlice.milliseconds) {
+                uiTransitionEvents.first()
+                true
+            } ?: false
+            if (!gotAnother) break
         }
     }
 
