@@ -150,6 +150,7 @@ class LiveScreenCapturer(
     private var captureMode = CaptureMode.NONE
     private val lastFrameSentMs = AtomicLong(0L)
     private val sentFrameCount = AtomicLong(0L)
+    private val rateLimitRetryScheduled = AtomicBoolean(false)
 
     private var lastLumaGrid: IntArray? = null
     private var targetWidth = MAX_CAPTURE_WIDTH_PX
@@ -344,7 +345,16 @@ class LiveScreenCapturer(
                         secureOrRatePause = "Paused on FLAG_SECURE window"
                         null
                     }
-                    AccessibilityCaptureOutcome.RateLimited -> null
+                    AccessibilityCaptureOutcome.RateLimited -> {
+                        if (rateLimitRetryScheduled.compareAndSet(false, true)) {
+                            scope.launch {
+                                delay(380.milliseconds)
+                                rateLimitRetryScheduled.set(false)
+                                requestImmediateCapture()
+                            }
+                        }
+                        null
+                    }
                     is AccessibilityCaptureOutcome.Failed -> {
                         PetLogger.w("Accessibility screenshot failed: ${outcome.reason}")
                         null
@@ -446,7 +456,7 @@ class LiveScreenCapturer(
     companion object {
         private const val MAX_CAPTURE_WIDTH_PX = 720
         private const val JPEG_QUALITY = 72
-        private const val MIN_FRAME_INTERVAL_MS = 950L
+        private const val MIN_FRAME_INTERVAL_MS = 850L
         private const val PERIODIC_CHECK_MS = 1_000L
         private const val MAX_STATIC_HEARTBEAT_MS = 18_000L
     }

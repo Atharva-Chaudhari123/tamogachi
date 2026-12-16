@@ -293,21 +293,36 @@ class LiveToolExecutor(
                 if (isTaskRunning()) {
                     errorResult("An autonomous task is currently running. Call stop_phone_task first.")
                 } else {
-                    actionResultWithPostScreen(actionPerformer.performBack())
+                    val before = perceiver.latestSnapshot()
+                    actionResultWithPostScreen(
+                        res = actionPerformer.performBack(),
+                        beforePkg = before?.packageName,
+                        beforeFp = before?.let(::snapshotFingerprint)
+                    )
                 }
 
             LiveToolDeclarations.TOOL_PRESS_HOME ->
                 if (isTaskRunning()) {
                     errorResult("An autonomous task is currently running. Call stop_phone_task first.")
                 } else {
-                    actionResultWithPostScreen(actionPerformer.performHome())
+                    val before = perceiver.latestSnapshot()
+                    actionResultWithPostScreen(
+                        res = actionPerformer.performHome(),
+                        beforePkg = before?.packageName,
+                        beforeFp = before?.let(::snapshotFingerprint)
+                    )
                 }
 
             LiveToolDeclarations.TOOL_PRESS_RECENTS ->
                 if (isTaskRunning()) {
                     errorResult("An autonomous task is currently running. Call stop_phone_task first.")
                 } else {
-                    actionResultWithPostScreen(actionPerformer.performRecents())
+                    val before = perceiver.latestSnapshot()
+                    actionResultWithPostScreen(
+                        res = actionPerformer.performRecents(),
+                        beforePkg = before?.packageName,
+                        beforeFp = before?.let(::snapshotFingerprint)
+                    )
                 }
 
             LiveToolDeclarations.TOOL_CLICK_ELEMENT -> {
@@ -317,7 +332,8 @@ class LiveToolExecutor(
                 if (idx == null || idx < 0) {
                     errorResult("Invalid or missing element index.")
                 } else {
-                    val expectedLabel = explicitLabel ?: snapshotById(snapshotId)
+                    val presentedSnap = snapshotById(snapshotId)
+                    val expectedLabel = explicitLabel ?: presentedSnap
                         ?.compactElements
                         ?.getOrNull(idx)
                         ?.label
@@ -331,7 +347,7 @@ class LiveToolExecutor(
                     )
                     val summaryLabel = expectedLabel?.let { ", '$it'" }.orEmpty()
                     executeWithSafety(decision, "click_element($idx$summaryLabel)") {
-                        performSafeIndexClick(idx, expectedLabel)
+                        performSafeIndexClick(idx, expectedLabel, presentedSnap)
                     }
                 }
             }
@@ -835,15 +851,35 @@ class LiveToolExecutor(
         return actionResultWithPostScreen(
             res = res,
             maxSettleWaitMs = maxSettleWaitMs,
-            typedAutocompleteQuery = typedAutocompleteQuery
+            typedAutocompleteQuery = typedAutocompleteQuery,
+            beforePkg = snapshot.packageName,
+            beforeFp = snapshotFingerprint(snapshot)
         )
     }
 
     private suspend fun actionResultWithPostScreen(
         res: ActionResult,
         maxSettleWaitMs: Long = 260L,
-        typedAutocompleteQuery: String? = null
+        typedAutocompleteQuery: String? = null,
+        beforePkg: String? = null,
+        beforeFp: String? = null
     ): Map<String, Any?> {
+        if (res.actionName.startsWith("CLICK_STALE_SCREEN") && isAccessibilityConnected()) {
+            val fresh = perceiver.latestSnapshot() ?: perceiver.captureScreen()
+            rememberPresentedSnapshot(fresh)
+            val (w, h) = actionPerformer.screenDimensions()
+            return linkedMapOf(
+                "success" to false,
+                "stale_screen_detected" to true,
+                "action" to res.actionName,
+                "message" to res.message,
+                "snapshot_id" to fresh.snapshotId,
+                "package_name" to (fresh.packageName ?: ""),
+                "screen_width" to w,
+                "screen_height" to h,
+                "screen_compact_after" to fresh.toCompactString()
+            )
+        }
         if (!res.success || !isAccessibilityConnected()) {
             return linkedMapOf(
                 "success" to res.success,
@@ -853,6 +889,11 @@ class LiveToolExecutor(
         }
         awaitUiSettled(minOf(maxSettleWaitMs, 320L))
         var after = perceiver.captureScreen()
+
+        val isLauncherSource = beforePkg?.lowercase()?.contains("launcher") == true &&
+            (res.actionName.startsWith("CLICK_") || res.actionName.startsWith("TAP_"))
+        val expectPackageTransition = res.actionName.startsWith("OPEN_APP(") || isLauncherSource
+
         if (typedAutocompleteQuery != null || hasLoadingIndicator(after)) {
             val asyncBudget = maxOf(maxSettleWaitMs, if (hasLoadingIndicator(after)) 2_000L else 1_400L)
             after = awaitDynamicResults(
@@ -861,7 +902,21 @@ class LiveToolExecutor(
                 maxWaitMs = asyncBudget,
                 requireChange = typedAutocompleteQuery == null
             )
+        } else if (expectPackageTransition && beforePkg != null && after.packageName == beforePkg) {
+            // Wait past launcher close animation until the launched app renders its real window.
+            after = awaitDynamicResults(
+                baseline = after,
+                queryHint = null,
+                maxWaitMs = 1_100L,
+                requireChange = true,
+                requirePackageChangeFrom = beforePkg
+            )
+        } else if (beforeFp != null && snapshotFingerprint(after) == beforeFp) {
+            // Navigation/tap animation hasn't completed yet: give one extra settle pass before returning old UI.
+            awaitUiSettled(360L)
+            after = perceiver.captureScreen()
         }
+
         rememberPresentedSnapshot(after)
         val (w, h) = actionPerformer.screenDimensions()
         return linkedMapOf(
@@ -878,9 +933,24 @@ class LiveToolExecutor(
 
     private suspend fun performSafeIndexClick(
         idx: Int,
-        expectedLabel: String?
+        expectedLabel: String?,
+        presentedSnap: ScreenSnapshot?
     ): ActionResult {
         val liveSnap = perceiver.captureScreen()
+        val oldPkg = presentedSnap?.packageName
+        val newPkg = liveSnap.packageName
+        if (oldPkg != null && newPkg != null && oldPkg != newPkg) {
+            val labelPresentOnNewScreen = expectedLabel != null &&
+                ElementTextMatcher.findAllMatches(liveSnap.compactElements, expectedLabel).isNotEmpty()
+            if (!labelPresentOnNewScreen) {
+                return ActionResult(
+                    success = false,
+                    actionName = "CLICK_STALE_SCREEN($oldPkg->$newPkg)",
+                    message = "Screen changed from '$oldPkg' to '$newPkg'; aborted stale index [$idx] tap and refreshed screen."
+                )
+            }
+        }
+
         val liveEl = liveSnap.compactElements.getOrNull(idx)
         val indexStillMatches = expectedLabel == null || labelsMatchForRebind(liveEl?.label, expectedLabel)
         if (indexStillMatches && liveEl != null) {
@@ -915,7 +985,8 @@ class LiveToolExecutor(
         baseline: ScreenSnapshot,
         queryHint: String?,
         maxWaitMs: Long,
-        requireChange: Boolean
+        requireChange: Boolean,
+        requirePackageChangeFrom: String? = null
     ): ScreenSnapshot {
         if (!requireChange && queryHint != null && hasNonInputSuggestion(baseline, queryHint) && !hasLoadingIndicator(baseline)) {
             return baseline
@@ -934,6 +1005,16 @@ class LiveToolExecutor(
             val candidate = perceiver.captureScreen()
             latest = candidate
             val loadingNow = hasLoadingIndicator(candidate)
+            if (requirePackageChangeFrom != null) {
+                if (candidate.packageName != null &&
+                    candidate.packageName != requirePackageChangeFrom &&
+                    candidate.compactElements.size > 3 &&
+                    !loadingNow
+                ) {
+                    return candidate
+                }
+                continue
+            }
             if (queryHint != null && hasNonInputSuggestion(candidate, queryHint) && !loadingNow) {
                 return candidate
             }

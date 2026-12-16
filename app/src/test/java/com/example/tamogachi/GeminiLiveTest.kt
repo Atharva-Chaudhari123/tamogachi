@@ -1026,4 +1026,133 @@ class GeminiLiveTest {
             assertEquals("Should automatically rebind [1] -> [2] ('Nandurbar CBS'), never clicking Ad Banner [1]", listOf(2), clickedIndices)
         }
     }
+
+    @Test
+    fun `stale screen package change aborts misclick and open_app waits past launcher animation`() {
+        fun el(idx: Int, label: String) = com.example.tamogachi.agent.model.CompactElement(
+            index = idx,
+            shortType = "TextView",
+            viewIdShort = null,
+            label = label,
+            bounds = com.example.tamogachi.agent.model.ElementBounds(0, idx * 80, 400, idx * 80 + 70),
+            isClickable = true,
+            isEditable = false,
+            isScrollable = false,
+            isFocused = false,
+            isCheckable = false,
+            isChecked = false,
+            isEnabled = true,
+            isPassword = false
+        )
+
+        val msrtcSnap = com.example.tamogachi.agent.model.ScreenSnapshot(
+            snapshotId = 201L,
+            timestampMs = 1L,
+            status = com.example.tamogachi.agent.model.PerceptionStatus.SUCCESS,
+            packageName = "com.itms_consumer.msrtc.msrtc",
+            windowTitle = "MSRTCN",
+            compactElements = listOf(el(0, "From"), el(1, "To"))
+        )
+        val launcherMidTransitionSnap = com.example.tamogachi.agent.model.ScreenSnapshot(
+            snapshotId = 202L,
+            timestampMs = 2L,
+            status = com.example.tamogachi.agent.model.PerceptionStatus.SUCCESS,
+            packageName = "com.sec.android.app.launcher",
+            windowTitle = "One UI Home",
+            compactElements = listOf(el(0, "Zomato"))
+        )
+        val zomatoLoadedSnap = com.example.tamogachi.agent.model.ScreenSnapshot(
+            snapshotId = 203L,
+            timestampMs = 3L,
+            status = com.example.tamogachi.agent.model.PerceptionStatus.SUCCESS,
+            packageName = "com.application.zomato",
+            windowTitle = "Zomato",
+            compactElements = listOf(el(0, "Search"), el(1, "Delivery"), el(2, "Dining"), el(3, "Offers"))
+        )
+
+        var mode = "msrtc"
+        var openAppReads = 0
+        val clicks = mutableListOf<Int>()
+
+        val perceiver = object : com.example.tamogachi.agent.perception.ScreenPerceiver {
+            override fun captureScreen() = when (mode) {
+                "msrtc" -> msrtcSnap
+                "launcher" -> launcherMidTransitionSnap
+                else -> {
+                    openAppReads++
+                    if (openAppReads == 1) launcherMidTransitionSnap else zomatoLoadedSnap
+                }
+            }
+            override fun latestSnapshot() = when (mode) {
+                "msrtc" -> msrtcSnap
+                "launcher" -> launcherMidTransitionSnap
+                else -> if (openAppReads <= 1) launcherMidTransitionSnap else zomatoLoadedSnap
+            }
+        }
+        val performer = object : com.example.tamogachi.agent.action.ActionPerformer {
+            override suspend fun performBack() = com.example.tamogachi.agent.model.ActionResult(true, "BACK", "ok")
+            override suspend fun performHome() = com.example.tamogachi.agent.model.ActionResult(true, "HOME", "ok")
+            override suspend fun performRecents() = com.example.tamogachi.agent.model.ActionResult(true, "RECENTS", "ok")
+            override suspend fun clickElementByIndex(index: Int): com.example.tamogachi.agent.model.ActionResult {
+                clicks.add(index)
+                return com.example.tamogachi.agent.model.ActionResult(true, "CLICK($index)", "ok")
+            }
+            override suspend fun tapAt(x: Float, y: Float) = com.example.tamogachi.agent.model.ActionResult(true, "TAP", "ok")
+            override suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long) =
+                com.example.tamogachi.agent.model.ActionResult(true, "SWIPE", "ok")
+            override suspend fun typeText(text: String) = com.example.tamogachi.agent.model.ActionResult(true, "TYPE", "ok")
+            override suspend fun scrollForward() = com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_F", "ok")
+            override suspend fun scrollBackward() = com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_B", "ok")
+            override suspend fun openApp(packageName: String) =
+                com.example.tamogachi.agent.model.ActionResult(true, "OPEN_APP($packageName)", "Launched $packageName")
+            override suspend fun openSettingsPanel(settingKey: String) = com.example.tamogachi.agent.model.ActionResult(true, "PANEL", "ok")
+        }
+
+        val executor = com.example.tamogachi.agent.voice.LiveToolExecutor(
+            perceiver = perceiver,
+            actionPerformer = performer,
+            isAccessibilityConnected = { true },
+            isOverlayVisible = { true },
+            isTaskRunning = { false },
+            petStatsProvider = { PetStats() },
+            onStartAutonomousGoal = { true },
+            onStopAutonomousGoal = {},
+            requestManualConfirmation = { _, _ -> true },
+            onLogToolEvent = { _, _ -> }
+        )
+
+        kotlinx.coroutines.runBlocking {
+            // 1. Model sees MSRTCN (201), then phone switches externally to Launcher before click_element(0).
+            executor.execute(com.example.tamogachi.agent.voice.LiveFunctionCall("g1", LiveToolDeclarations.TOOL_GET_SCREEN_STATE))
+            mode = "launcher"
+            val staleClick = executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall(
+                    "c_stale",
+                    LiveToolDeclarations.TOOL_CLICK_ELEMENT,
+                    mapOf("index" to 0, "snapshot_id" to 201)
+                )
+            )
+            @Suppress("UNCHECKED_CAST")
+            val staleOut = staleClick.response["output"] as Map<String, Any?>
+            assertEquals(false, staleOut["success"])
+            assertEquals(true, staleOut["stale_screen_detected"])
+            assertTrue("Should NOT click wrong screen index", clicks.isEmpty())
+            assertEquals("com.sec.android.app.launcher", staleOut["package_name"])
+
+            // 2. open_app('Zomato') should wait past mid-transition launcher frame and return com.application.zomato!
+            mode = "opening_zomato"
+            val openRes = executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall(
+                    "open_z",
+                    LiveToolDeclarations.TOOL_OPEN_APP,
+                    mapOf("package_name" to "Zomato")
+                )
+            )
+            @Suppress("UNCHECKED_CAST")
+            val openOut = openRes.response["output"] as Map<String, Any?>
+            assertEquals(true, openOut["success"])
+            assertEquals("com.application.zomato", openOut["package_name"])
+            assertEquals(203L, openOut["snapshot_id"])
+        }
+    }
 }
