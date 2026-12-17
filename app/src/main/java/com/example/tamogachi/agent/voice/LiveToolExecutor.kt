@@ -892,9 +892,20 @@ class LiveToolExecutor(
 
         val isLauncherSource = beforePkg?.lowercase()?.contains("launcher") == true &&
             (res.actionName.startsWith("CLICK_") || res.actionName.startsWith("TAP_"))
-        val expectPackageTransition = res.actionName.startsWith("OPEN_APP(") || isLauncherSource
+        val isHomeFromNonLauncher = res.actionName == "HOME" &&
+            beforePkg != null && !beforePkg.lowercase().contains("launcher")
+        val expectPackageTransition = res.actionName.startsWith("OPEN_APP(") || isLauncherSource || isHomeFromNonLauncher
 
-        if (typedAutocompleteQuery != null || hasLoadingIndicator(after)) {
+        if (after.status != PerceptionStatus.SUCCESS) {
+            // Transient empty/animating window (e.g., Recents opening): wait briefly for active UI to appear.
+            after = awaitDynamicResults(
+                baseline = after,
+                queryHint = null,
+                maxWaitMs = 950L,
+                requireChange = true,
+                requireActiveWindow = true
+            )
+        } else if (typedAutocompleteQuery != null || hasLoadingIndicator(after)) {
             val asyncBudget = maxOf(maxSettleWaitMs, if (hasLoadingIndicator(after)) 2_000L else 1_400L)
             after = awaitDynamicResults(
                 baseline = after,
@@ -903,7 +914,7 @@ class LiveToolExecutor(
                 requireChange = typedAutocompleteQuery == null
             )
         } else if (expectPackageTransition && beforePkg != null && after.packageName == beforePkg) {
-            // Wait past launcher close animation until the launched app renders its real window.
+            // Wait past app-launch / Home-closing animation until the target window lands.
             after = awaitDynamicResults(
                 baseline = after,
                 queryHint = null,
@@ -986,7 +997,8 @@ class LiveToolExecutor(
         queryHint: String?,
         maxWaitMs: Long,
         requireChange: Boolean,
-        requirePackageChangeFrom: String? = null
+        requirePackageChangeFrom: String? = null,
+        requireActiveWindow: Boolean = false
     ): ScreenSnapshot {
         if (!requireChange && queryHint != null && hasNonInputSuggestion(baseline, queryHint) && !hasLoadingIndicator(baseline)) {
             return baseline
@@ -1005,8 +1017,18 @@ class LiveToolExecutor(
             val candidate = perceiver.captureScreen()
             latest = candidate
             val loadingNow = hasLoadingIndicator(candidate)
+            if (requireActiveWindow) {
+                if (candidate.status == PerceptionStatus.SUCCESS &&
+                    candidate.compactElements.isNotEmpty() &&
+                    !loadingNow
+                ) {
+                    return candidate
+                }
+                continue
+            }
             if (requirePackageChangeFrom != null) {
-                if (candidate.packageName != null &&
+                if (candidate.status == PerceptionStatus.SUCCESS &&
+                    candidate.packageName != null &&
                     candidate.packageName != requirePackageChangeFrom &&
                     candidate.compactElements.size > 3 &&
                     !loadingNow

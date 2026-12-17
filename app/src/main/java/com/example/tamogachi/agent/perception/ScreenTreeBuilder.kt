@@ -266,12 +266,27 @@ object ElementTextMatcher {
     private val TEXT_MD_REGEX = Regex("""(?:^|\b)([a-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?(?:\b|$)""")
     private val TIME_QUERY_REGEX = Regex("""(?:^|\b)(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)?(?:\b|$)""")
 
+    private val PUNCT_SEPARATORS_REGEX = Regex("""[:\-_/•|,'"&()+\s]+""")
+
+    private fun normalizeForMatch(raw: String): String =
+        raw.trim()
+            .lowercase()
+            .replace(PUNCT_SEPARATORS_REGEX, " ")
+            .trim()
+
     fun findBestMatch(elements: List<CompactElement>, query: String): CompactElement? =
         findAllMatches(elements, query).firstOrNull()?.element
 
     fun findAllMatches(elements: List<CompactElement>, query: String): List<ScreenSearchMatch> {
         val q = query.trim().lowercase()
         if (q.isEmpty()) return emptyList()
+        val qNorm = normalizeForMatch(q)
+        val qTokens = qNorm.split(' ').filter { it.length >= 2 }
+        val orderedTokenRegex = if (qTokens.size >= 2) {
+            Regex("""\b""" + qTokens.joinToString(""".*\b""") { Regex.escape(it) } + """\b""")
+        } else {
+            null
+        }
         val parsedDate = parseDateQuery(q)
         val parsedTime = if (parsedDate == null) parseTimeQuery(q) else null
 
@@ -279,16 +294,21 @@ object ElementTextMatcher {
         for (el in elements) {
             if (el.isPassword || el.bounds.isEmpty) continue
             val labelLower = el.label?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: continue
+            val labelNorm = normalizeForMatch(labelLower)
 
             val textScore = when {
                 labelLower == q -> 120
+                qNorm.isNotEmpty() && labelNorm == qNorm -> 115
                 labelLower.startsWith(q) -> 75
+                qNorm.length >= 3 && labelNorm.startsWith(qNorm) -> 70
                 labelLower.contains(q) -> 45
+                qNorm.length >= 3 && labelNorm.contains(qNorm) -> 42
                 parsedDate != null && matchesCalendarLabel(labelLower, parsedDate) -> {
                     // Prefer individual calendar day cells ("Friday, 18 December 2026") over header summaries.
                     if (labelLower.contains("current selection")) 50 else 105
                 }
                 parsedTime != null && matchesTimeLabel(labelLower, parsedTime) -> 95
+                orderedTokenRegex != null && orderedTokenRegex.containsMatchIn(labelNorm) -> 38
                 labelLower.length >= 3 && q.contains(labelLower) -> 20
                 else -> continue
             }

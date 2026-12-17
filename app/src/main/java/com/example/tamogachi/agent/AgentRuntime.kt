@@ -1617,6 +1617,18 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
         activeLiveToolJob = runtimeScope.launch(Dispatchers.Default) {
             val responses = mutableListOf<LiveToolResponseItem>()
             var announcedToolUi = false
+            var priorUiFailureMessage: String? = null
+
+            val independentBatchTools = setOf(
+                com.example.tamogachi.agent.voice.LiveToolDeclarations.TOOL_OPEN_APP,
+                com.example.tamogachi.agent.voice.LiveToolDeclarations.TOOL_ADJUST_VOLUME,
+                com.example.tamogachi.agent.voice.LiveToolDeclarations.TOOL_GET_PET_STATUS,
+                com.example.tamogachi.agent.voice.LiveToolDeclarations.TOOL_START_SCREEN_SHARE,
+                com.example.tamogachi.agent.voice.LiveToolDeclarations.TOOL_STOP_SCREEN_SHARE,
+                com.example.tamogachi.agent.voice.LiveToolDeclarations.TOOL_ENTER_BLINDS_MODE,
+                com.example.tamogachi.agent.voice.LiveToolDeclarations.TOOL_EXIT_BLINDS_MODE,
+                com.example.tamogachi.agent.voice.LiveToolDeclarations.TOOL_STOP_PHONE_TASK
+            )
 
             suspend fun executeOneQueuedCall(call: LiveFunctionCall) {
                 if (liveToolGeneration.get() != expectedGeneration) return
@@ -1625,6 +1637,22 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                 }
                 if (cancelled) {
                     PetLogger.d("Live toolCall skipped (cancelled by server): ${call.name}#${call.id}")
+                    return
+                }
+
+                if (priorUiFailureMessage != null && call.name !in independentBatchTools) {
+                    val skippedResp = LiveToolResponseItem(
+                        id = call.id,
+                        name = call.name,
+                        response = linkedMapOf(
+                            "output" to linkedMapOf<String, Any?>(
+                                "success" to false,
+                                "skipped_after_failure" to true,
+                                "message" to "Skipped queued '${call.name}' because an earlier UI step failed or changed screens ($priorUiFailureMessage)."
+                            )
+                        )
+                    )
+                    responses.add(skippedResp)
                     return
                 }
 
@@ -1666,6 +1694,13 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                             result = executor.execute(call)
                             completed = true
                             responses.add(result)
+                            if (call.name !in independentBatchTools) {
+                                @Suppress("UNCHECKED_CAST")
+                                val outputMap = result.response["output"] as? Map<String, Any?>
+                                if (outputMap?.get("success") == false) {
+                                    priorUiFailureMessage = (outputMap["message"] as? String) ?: "${call.name} failed"
+                                }
+                            }
                         } finally {
                             liveToolDeduplicator.finish(call, result, executed = completed)
                         }

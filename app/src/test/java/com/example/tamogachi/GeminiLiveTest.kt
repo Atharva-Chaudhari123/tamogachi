@@ -1155,4 +1155,125 @@ class GeminiLiveTest {
             assertEquals(203L, openOut["snapshot_id"])
         }
     }
+
+    @Test
+    fun `punctuation tolerant ElementTextMatcher and HOME-RECENTS transition settle work`() {
+        fun el(idx: Int, label: String, clickable: Boolean = true) = com.example.tamogachi.agent.model.CompactElement(
+            index = idx,
+            shortType = "TextView",
+            viewIdShort = null,
+            label = label,
+            bounds = com.example.tamogachi.agent.model.ElementBounds(0, idx * 80, 400, idx * 80 + 70),
+            isClickable = clickable,
+            isEditable = false,
+            isScrollable = false,
+            isFocused = false,
+            isCheckable = false,
+            isChecked = false,
+            isEnabled = true,
+            isPassword = false
+        )
+
+        val sortOptions = listOf(
+            el(2, "Sort", clickable = false),
+            el(8, "What's new"),
+            el(12, "Price - high to low"),
+            el(24, "Price - low to high")
+        )
+        val matched = com.example.tamogachi.agent.perception.ElementTextMatcher.findBestMatch(sortOptions, "Price: Low to High")
+        assertEquals("Should match 'Price - low to high' despite ':' vs '-'", 24, matched?.index)
+
+        val myntraClosing = com.example.tamogachi.agent.model.ScreenSnapshot(
+            snapshotId = 301L,
+            timestampMs = 1L,
+            status = com.example.tamogachi.agent.model.PerceptionStatus.SUCCESS,
+            packageName = "com.myntra.android",
+            windowTitle = "Myntra",
+            compactElements = listOf(el(0, "Sort"), el(1, "Filter"), el(2, "Men"), el(3, "Sneakers"))
+        )
+        val homeSettled = com.example.tamogachi.agent.model.ScreenSnapshot(
+            snapshotId = 302L,
+            timestampMs = 2L,
+            status = com.example.tamogachi.agent.model.PerceptionStatus.SUCCESS,
+            packageName = "com.sec.android.app.launcher",
+            windowTitle = "One UI Home",
+            compactElements = listOf(el(0, "Phone"), el(1, "Play Store"), el(2, "Clock"), el(3, "Camera"))
+        )
+        val noActiveWindow = com.example.tamogachi.agent.model.ScreenSnapshot(
+            snapshotId = 303L,
+            timestampMs = 3L,
+            status = com.example.tamogachi.agent.model.PerceptionStatus.NO_ACTIVE_WINDOW,
+            packageName = null,
+            windowTitle = null,
+            compactElements = emptyList()
+        )
+        val recentsSettled = com.example.tamogachi.agent.model.ScreenSnapshot(
+            snapshotId = 304L,
+            timestampMs = 4L,
+            status = com.example.tamogachi.agent.model.PerceptionStatus.SUCCESS,
+            packageName = "com.sec.android.app.launcher",
+            windowTitle = "One UI Home",
+            compactElements = listOf(el(6, "Close all"), el(7, "Play Store"))
+        )
+
+        var scenario = "home"
+        var callNum = 0
+        val perceiver = object : com.example.tamogachi.agent.perception.ScreenPerceiver {
+            override fun captureScreen(): com.example.tamogachi.agent.model.ScreenSnapshot {
+                callNum++
+                return when (scenario) {
+                    "home" -> if (callNum == 1) myntraClosing else homeSettled
+                    else -> if (callNum == 1) noActiveWindow else recentsSettled
+                }
+            }
+            override fun latestSnapshot() = when (scenario) {
+                "home" -> myntraClosing
+                else -> homeSettled
+            }
+        }
+        val performer = object : com.example.tamogachi.agent.action.ActionPerformer {
+            override suspend fun performBack() = com.example.tamogachi.agent.model.ActionResult(true, "BACK", "ok")
+            override suspend fun performHome() = com.example.tamogachi.agent.model.ActionResult(true, "HOME", "ok")
+            override suspend fun performRecents() = com.example.tamogachi.agent.model.ActionResult(true, "RECENTS", "ok")
+            override suspend fun clickElementByIndex(index: Int) = com.example.tamogachi.agent.model.ActionResult(true, "CLICK", "ok")
+            override suspend fun tapAt(x: Float, y: Float) = com.example.tamogachi.agent.model.ActionResult(true, "TAP", "ok")
+            override suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long) =
+                com.example.tamogachi.agent.model.ActionResult(true, "SWIPE", "ok")
+            override suspend fun typeText(text: String) = com.example.tamogachi.agent.model.ActionResult(true, "TYPE", "ok")
+            override suspend fun scrollForward() = com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_F", "ok")
+            override suspend fun scrollBackward() = com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_B", "ok")
+            override suspend fun openApp(packageName: String) = com.example.tamogachi.agent.model.ActionResult(true, "OPEN", "ok")
+            override suspend fun openSettingsPanel(settingKey: String) = com.example.tamogachi.agent.model.ActionResult(true, "PANEL", "ok")
+        }
+
+        val executor = com.example.tamogachi.agent.voice.LiveToolExecutor(
+            perceiver = perceiver,
+            actionPerformer = performer,
+            isAccessibilityConnected = { true },
+            isOverlayVisible = { true },
+            isTaskRunning = { false },
+            petStatsProvider = { PetStats() },
+            onStartAutonomousGoal = { true },
+            onStopAutonomousGoal = {},
+            requestManualConfirmation = { _, _ -> true },
+            onLogToolEvent = { _, _ -> }
+        )
+
+        kotlinx.coroutines.runBlocking {
+            val homeRes = executor.execute(com.example.tamogachi.agent.voice.LiveFunctionCall("h1", LiveToolDeclarations.TOOL_PRESS_HOME))
+            @Suppress("UNCHECKED_CAST")
+            val homeOut = homeRes.response["output"] as Map<String, Any?>
+            assertEquals("com.sec.android.app.launcher", homeOut["package_name"])
+            assertEquals(302L, homeOut["snapshot_id"])
+
+            scenario = "recents"
+            callNum = 0
+            val recentsRes = executor.execute(com.example.tamogachi.agent.voice.LiveFunctionCall("r1", LiveToolDeclarations.TOOL_PRESS_RECENTS))
+            @Suppress("UNCHECKED_CAST")
+            val recentsOut = recentsRes.response["output"] as Map<String, Any?>
+            assertEquals("com.sec.android.app.launcher", recentsOut["package_name"])
+            assertEquals(304L, recentsOut["snapshot_id"])
+            assertTrue((recentsOut["screen_compact_after"] as String).contains("Close all"))
+        }
+    }
 }
