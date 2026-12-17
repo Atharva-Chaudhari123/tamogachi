@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -770,6 +771,202 @@ class AccessibilityActionPerformer(
         } else {
             fail(actionName, "No volume stream adjusted.")
         }
+    }
+
+    override suspend fun clipboardAction(
+        action: String,
+        text: String?,
+        index: Int?
+    ): ActionResult {
+        val op = action.trim().lowercase()
+        val actionName = "CLIPBOARD_${op.uppercase()}"
+        val cm = appContext.getSystemService(ClipboardManager::class.java)
+            ?: return fail(actionName, "System ClipboardManager unavailable.")
+
+        return when (op) {
+            "read" -> {
+                if (!cm.hasPrimaryClip()) {
+                    return succeed(actionName, "Clipboard is empty.")
+                }
+                val desc = cm.primaryClipDescription
+                val isSensitive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    desc?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true
+                } else {
+                    false
+                }
+                if (isSensitive) {
+                    return fail(actionName, "Clipboard contains sensitive content (password/OTP) and is redacted for safety.")
+                }
+                val clip = runCatching { cm.primaryClip }.getOrNull()
+                val clipText = if (clip != null && clip.itemCount > 0) {
+                    runCatching { clip.getItemAt(0)?.coerceToText(appContext)?.toString() }.getOrNull()
+                } else {
+                    null
+                }
+                when {
+                    clipText != null -> succeed(actionName, clipText)
+                    else -> fail(
+                        actionName,
+                        "Android restricted reading background clipboard from another app. You can still use clipboard_action('paste') directly into an active text field, or open PetAgent to inspect it."
+                    )
+                }
+            }
+
+            "copy" -> {
+                val explicit = text?.takeIf { it.isNotEmpty() }
+                if (explicit != null) {
+                    return runCatching {
+                        cm.setPrimaryClip(ClipData.newPlainText("PetAgent", explicit))
+                        succeed(actionName, "Copied ${explicit.length} char(s) to clipboard.")
+                    }.getOrElse { e ->
+                        fail(actionName, "Failed to write clipboard: ${e.message}")
+                    }
+                }
+
+                val service = serviceProvider()
+                    ?: return fail(actionName, "Accessibility service is not connected.")
+                val targetNode = resolveClipboardNode(service, index, writableOnly = false)
+                    ?: return fail(actionName, "No focused or indexed element found to copy from.")
+
+                val isPassword = ScreenTreeBuilder.isPasswordField(targetNode.isPassword, targetNode.inputType)
+                if (isPassword) {
+                    return fail(actionName, "Refused to copy from a password field.")
+                }
+
+                val directCopy = runCatching {
+                    targetNode.performAction(AccessibilityNodeInfo.ACTION_COPY)
+                }.getOrDefault(false)
+                val nodeText = targetNode.text?.toString()?.takeIf { it.isNotEmpty() }
+                    ?: targetNode.contentDescription?.toString()?.takeIf { it.isNotEmpty() }
+
+                if (directCopy) {
+                    return succeed(actionName, "Copied text via system ACTION_COPY.")
+                }
+                if (nodeText != null) {
+                    return runCatching {
+                        cm.setPrimaryClip(ClipData.newPlainText("PetAgent", nodeText))
+                        succeed(actionName, "Copied \"${nodeText.take(60)}\" (${nodeText.length} chars) to clipboard.")
+                    }.getOrElse { e ->
+                        fail(actionName, "Failed to set clipboard from element text: ${e.message}")
+                    }
+                }
+                fail(actionName, "Target element has no selected text or copyable text.")
+            }
+
+            "paste" -> {
+                val service = serviceProvider()
+                    ?: return fail(actionName, "Accessibility service is not connected.")
+                val targetNode = resolveClipboardNode(service, index, writableOnly = true)
+                    ?: return fail(actionName, "No focused editable field found to paste into.")
+
+                val isPassword = ScreenTreeBuilder.isPasswordField(targetNode.isPassword, targetNode.inputType)
+                if (!text.isNullOrEmpty() && !isPassword) {
+                    runCatching { cm.setPrimaryClip(ClipData.newPlainText("PetAgent", text)) }
+                }
+
+                var pasted = runCatching {
+                    targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                }.getOrDefault(false)
+
+                if (!pasted && !isPassword) {
+                    val fallbackText = text?.takeIf { it.isNotEmpty() } ?: runCatching {
+                        val clip = cm.primaryClip
+                        if (clip != null && clip.itemCount > 0) {
+                            clip.getItemAt(0)?.coerceToText(appContext)?.toString()
+                        } else null
+                    }.getOrNull()
+                    if (!fallbackText.isNullOrEmpty()) {
+                        val args = Bundle().apply {
+                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, fallbackText)
+                        }
+                        pasted = runCatching {
+                            targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                        }.getOrDefault(false)
+                    }
+                }
+
+                if (pasted) {
+                    succeed(actionName, "Pasted clipboard content into input field.")
+                } else {
+                    fail(actionName, "Input field rejected ACTION_PASTE and clipboard fallback is unavailable.")
+                }
+            }
+
+            "cut" -> {
+                val service = serviceProvider()
+                    ?: return fail(actionName, "Accessibility service is not connected.")
+                val targetNode = resolveClipboardNode(service, index, writableOnly = true)
+                    ?: return fail(actionName, "No focused editable field found to cut from.")
+                if (ScreenTreeBuilder.isPasswordField(targetNode.isPassword, targetNode.inputType)) {
+                    return fail(actionName, "Refused to cut from a password field.")
+                }
+                val directCut = runCatching {
+                    targetNode.performAction(AccessibilityNodeInfo.ACTION_CUT)
+                }.getOrDefault(false)
+                if (directCut) {
+                    return succeed(actionName, "Cut selected text to clipboard.")
+                }
+                val existing = targetNode.text?.toString()?.takeIf { it.isNotEmpty() }
+                if (existing != null) {
+                    runCatching { cm.setPrimaryClip(ClipData.newPlainText("PetAgent", existing)) }
+                    val clearArgs = Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+                    }
+                    val cleared = runCatching {
+                        targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clearArgs)
+                    }.getOrDefault(false)
+                    if (cleared) {
+                        return succeed(actionName, "Cut ${existing.length} char(s) to clipboard.")
+                    }
+                }
+                fail(actionName, "Could not cut text from the target field.")
+            }
+
+            "clear" -> runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    cm.clearPrimaryClip()
+                } else {
+                    cm.setPrimaryClip(ClipData.newPlainText("", ""))
+                }
+                succeed(actionName, "Cleared clipboard.")
+            }.getOrElse { e ->
+                fail(actionName, "Failed to clear clipboard: ${e.message}")
+            }
+
+            else -> fail(actionName, "Unknown clipboard action '$action'. Use read, copy, paste, cut, or clear.")
+        }
+    }
+
+    private fun resolveClipboardNode(
+        service: AccessibilityService,
+        index: Int?,
+        writableOnly: Boolean
+    ): AccessibilityNodeInfo? {
+        if (index != null) {
+            val node = perceiver.getNodeForCompactIndex(index)
+            if (node != null && runCatching { node.refresh() }.getOrDefault(false)) {
+                if (writableOnly) {
+                    runCatching { node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+                }
+                return node
+            }
+        }
+        val focused = findFocusedEditableNode(service)
+        if (focused != null && (!writableOnly || focused.isEditable)) {
+            return focused
+        }
+        if (writableOnly) {
+            val snap = perceiver.captureScreen()
+            val editIdx = snap.compactElements.firstOrNull { it.isEditable && it.isEnabled }?.index
+            if (editIdx != null) {
+                val editNode = perceiver.getNodeForCompactIndex(editIdx)
+                if (editNode != null) {
+                    runCatching { editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+                    return editNode
+                }
+            }
+        }
+        return focused
     }
 
     private fun resolvePackageOrDisplayName(pm: PackageManager, input: String): String {

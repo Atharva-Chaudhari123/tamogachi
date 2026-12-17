@@ -119,6 +119,9 @@ fun PetAgentConsoleScreen(
     var hasMicPermission by remember {
         mutableStateOf(AgentRuntime.hasRecordAudioPermission(context))
     }
+    var hasNotificationAccess by remember {
+        mutableStateOf(AgentRuntime.isNotificationAccessEnabled(context))
+    }
 
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -177,6 +180,7 @@ fun PetAgentConsoleScreen(
                 isEnabledInSettings = AgentRuntime.isServiceEnabledInSystem(context)
                 hasOverlayPermission = AgentRuntime.canDrawOverlays(context)
                 hasMicPermission = AgentRuntime.hasRecordAudioPermission(context)
+                hasNotificationAccess = AgentRuntime.isNotificationAccessEnabled(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -221,7 +225,7 @@ fun PetAgentConsoleScreen(
     }
 
     val micReady = AgentRuntime.hasRecordAudioPermission(context) || hasMicPermission
-    val setupComplete = isConnected && hasOverlayPermission && micReady && settings.hasApiKey
+    val setupComplete = isConnected && hasOverlayPermission && micReady && settings.hasApiKey && hasNotificationAccess
 
     Scaffold(
         topBar = {
@@ -293,6 +297,7 @@ fun PetAgentConsoleScreen(
             loopState.pendingConfirmation?.let { pending ->
                 ConfirmationGateCard(
                     pending = pending,
+                    hasApprovalPin = settings.hasApprovalPin,
                     onApprove = { AgentRuntime.resolveConfirmation(approved = true) },
                     onDeny = { AgentRuntime.resolveConfirmation(approved = false) }
                 )
@@ -305,10 +310,12 @@ fun PetAgentConsoleScreen(
                     isEnabledInSettings = isEnabledInSettings,
                     hasOverlayPermission = hasOverlayPermission,
                     hasMicPermission = micReady,
+                    hasNotificationAccess = hasNotificationAccess,
                     hasApiKey = settings.hasApiKey,
                     onFixAccessibility = ::openAccessibilitySettings,
                     onFixOverlay = ::openOverlayPermissionSettings,
                     onFixMic = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                    onFixNotifications = { AgentRuntime.openNotificationAccessSettings(context) },
                     onOpenSettings = { showSettingsScreen = true }
                 )
             }
@@ -409,10 +416,12 @@ private fun SetupChecklistCard(
     isEnabledInSettings: Boolean,
     hasOverlayPermission: Boolean,
     hasMicPermission: Boolean,
+    hasNotificationAccess: Boolean,
     hasApiKey: Boolean,
     onFixAccessibility: () -> Unit,
     onFixOverlay: () -> Unit,
     onFixMic: () -> Unit,
+    onFixNotifications: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     Card(
@@ -432,7 +441,7 @@ private fun SetupChecklistCard(
                 fontWeight = FontWeight.SemiBold
             )
             Text(
-                text = "Grant these items once to unlock hands-free voice and phone control:",
+                text = "Grant these items once to unlock hands-free voice, notifications, and phone control:",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSecondaryContainer
             )
@@ -460,6 +469,11 @@ private fun SetupChecklistCard(
                 if (!hasOverlayPermission) {
                     OutlinedButton(onClick = onFixOverlay) {
                         Text("Allow Overlay")
+                    }
+                }
+                if (!hasNotificationAccess) {
+                    OutlinedButton(onClick = onFixNotifications) {
+                        Text("Notification Access")
                     }
                 }
             }
@@ -520,6 +534,7 @@ private fun ActiveTaskBanner(
 @Composable
 private fun ConfirmationGateCard(
     pending: PendingConfirmation,
+    hasApprovalPin: Boolean,
     onApprove: () -> Unit,
     onDeny: () -> Unit
 ) {
@@ -546,7 +561,16 @@ private fun ConfirmationGateCard(
                 fontWeight = FontWeight.SemiBold
             )
             Text(
-                text = pending.reason,
+                text = buildString {
+                    append(pending.reason)
+                    append(
+                        if (hasApprovalPin) {
+                            " Say your Approval PIN or tap Approve."
+                        } else {
+                            " Tap Approve to continue."
+                        }
+                    )
+                },
                 style = MaterialTheme.typography.bodySmall
             )
             Row(

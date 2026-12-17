@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.example.tamogachi.agent.safety.ApprovalPinMatcher
 import com.example.tamogachi.agent.util.PetLogger
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -12,7 +13,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Encrypts and persists the user's LLM API key using Android's hardware-backed
+ * Encrypts and persists the user's LLM API key and Approval PIN using Android's hardware-backed
  * [KeyStore] (`AndroidKeyStore` AES-256-GCM) without needing deprecated third-party
  * `security-crypto` wrappers.
  */
@@ -29,22 +30,53 @@ class SecureKeyStore(context: Context) {
             clearApiKey()
             return
         }
+        saveEncrypted(KEY_IV, KEY_CIPHERTEXT, trimmed)
+    }
 
+    fun loadApiKey(): String? = loadEncrypted(KEY_IV, KEY_CIPHERTEXT, "API key")
+
+    fun clearApiKey() {
+        prefs.edit().remove(KEY_IV).remove(KEY_CIPHERTEXT).apply()
+    }
+
+    fun hasApprovalPin(): Boolean = !loadApprovalPin().isNullOrBlank()
+
+    fun saveApprovalPin(rawPin: String) {
+        val normalized = ApprovalPinMatcher.normalizePin(rawPin)
+        if (normalized.isEmpty()) {
+            clearApprovalPin()
+            return
+        }
+        saveEncrypted(PIN_IV, PIN_CIPHERTEXT, normalized)
+    }
+
+    fun verifyApprovalPin(candidatePin: String): Boolean {
+        val stored = loadApprovalPin() ?: return false
+        return ApprovalPinMatcher.matches(stored, candidatePin)
+    }
+
+    fun clearApprovalPin() {
+        prefs.edit().remove(PIN_IV).remove(PIN_CIPHERTEXT).apply()
+    }
+
+    private fun loadApprovalPin(): String? = loadEncrypted(PIN_IV, PIN_CIPHERTEXT, "Approval PIN")
+
+    private fun saveEncrypted(ivKey: String, cipherKey: String, plainText: String) {
         val secretKey = getOrCreateSecretKey()
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, secretKey)
         val iv = cipher.iv
-        val ciphertext = cipher.doFinal(trimmed.toByteArray(Charsets.UTF_8))
+        val ciphertext = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
 
         prefs.edit()
-            .putString(KEY_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
-            .putString(KEY_CIPHERTEXT, Base64.encodeToString(ciphertext, Base64.NO_WRAP))
+            .putString(ivKey, Base64.encodeToString(iv, Base64.NO_WRAP))
+            .putString(cipherKey, Base64.encodeToString(ciphertext, Base64.NO_WRAP))
             .apply()
     }
 
-    fun loadApiKey(): String? {
-        val ivBase64 = prefs.getString(KEY_IV, null) ?: return null
-        val cipherBase64 = prefs.getString(KEY_CIPHERTEXT, null) ?: return null
+    private fun loadEncrypted(ivKey: String, cipherKey: String, label: String): String? {
+        val ivBase64 = prefs.getString(ivKey, null) ?: return null
+        val cipherBase64 = prefs.getString(cipherKey, null) ?: return null
 
         return try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -56,14 +88,10 @@ class SecureKeyStore(context: Context) {
             cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
             String(cipher.doFinal(ciphertext), Charsets.UTF_8)
         } catch (e: Exception) {
-            PetLogger.w("Could not decrypt stored API key; clearing stale entry.", e)
-            clearApiKey()
+            PetLogger.w("Could not decrypt stored $label; clearing stale entry.", e)
+            prefs.edit().remove(ivKey).remove(cipherKey).apply()
             null
         }
-    }
-
-    fun clearApiKey() {
-        prefs.edit().remove(KEY_IV).remove(KEY_CIPHERTEXT).apply()
     }
 
     private fun getOrCreateSecretKey(): SecretKey {
@@ -95,5 +123,7 @@ class SecureKeyStore(context: Context) {
         const val PREFS_NAME = "pet_agent_secure_prefs"
         const val KEY_IV = "api_key_iv"
         const val KEY_CIPHERTEXT = "api_key_cipher"
+        const val PIN_IV = "approval_pin_iv"
+        const val PIN_CIPHERTEXT = "approval_pin_cipher"
     }
 }

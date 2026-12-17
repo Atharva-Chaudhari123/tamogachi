@@ -8,6 +8,7 @@ import com.example.tamogachi.agent.model.ActionResult
 import com.example.tamogachi.agent.model.CompactElement
 import com.example.tamogachi.agent.model.PerceptionStatus
 import com.example.tamogachi.agent.model.ScreenSnapshot
+import com.example.tamogachi.agent.perception.CapturedNotification
 import com.example.tamogachi.agent.perception.ElementTextMatcher
 import com.example.tamogachi.agent.perception.ScreenPerceiver
 import com.example.tamogachi.agent.perception.ScreenSearchMatch
@@ -39,6 +40,17 @@ class LiveToolExecutor(
     private val onStopScreenShare: () -> Unit = {},
     private val onEnterBlindsMode: suspend () -> Boolean = { false },
     private val onExitBlindsMode: suspend () -> Boolean = { true },
+    private val onEndLiveSession: () -> Unit = {},
+    private val hasApprovalPin: () -> Boolean = { false },
+    private val verifyApprovalPin: (String) -> Boolean = { false },
+    private val confirmationTimeoutMsProvider: () -> Long = { 60_000L },
+    private val hasPendingLoopConfirmation: () -> Boolean = { false },
+    private val onResolveLoopConfirmation: (Boolean) -> Unit = {},
+    private val onShowExternalConfirmation: ((actionSummary: String, reason: String) -> Unit)? = null,
+    private val onClearExternalConfirmation: (statusMessage: String) -> Unit = {},
+    private val isNotificationAccessEnabled: () -> Boolean = { false },
+    private val onReadNotifications: (limit: Int, filter: String?, includeOngoing: Boolean) -> List<CapturedNotification> = { _, _, _ -> emptyList() },
+    private val onDismissNotification: (keyOrApp: String) -> Pair<Boolean, String> = { false to "Notification access unavailable." },
     private val onLocateVisualTarget: suspend (target: String, screenshotBase64: String, compactContext: String) -> VisualTargetLocateResult = { _, _, _ ->
         VisualTargetLocateResult(found = false, reason = "Visual grounder unavailable.")
     },
@@ -47,20 +59,188 @@ class LiveToolExecutor(
     private val onLogToolEvent: (success: Boolean, message: String) -> Unit
 ) {
 
+    data class PendingSensitiveAction(
+        val summary: String,
+        val reason: String,
+        val beforePkg: String?,
+        val beforeFp: String?,
+        val maxSettleWaitMs: Long,
+        val typedAutocompleteQuery: String?,
+        val createdAtMs: Long,
+        var failedPinAttempts: Int = 0,
+        val perform: suspend () -> ActionResult
+    )
+
+    data class PendingResolutionOutcome(
+        val approved: Boolean,
+        val summary: String,
+        val success: Boolean,
+        val message: String
+    )
+
     private val recentSnapshots = ArrayDeque<ScreenSnapshot>()
+
+    @Volatile
+    private var pendingSensitiveAction: PendingSensitiveAction? = null
+
+    fun clearPendingSensitiveAction(reason: String = "Cleared pending confirmation.") {
+        val hadPending = pendingSensitiveAction != null
+        pendingSensitiveAction = null
+        if (hadPending) {
+            onClearExternalConfirmation(reason)
+        }
+    }
+
+    suspend fun resolvePendingSensitiveAction(approved: Boolean): PendingResolutionOutcome? {
+        val pending = pendingSensitiveAction ?: return null
+        pendingSensitiveAction = null
+        onClearExternalConfirmation(
+            if (approved) "Approved: ${pending.summary}" else "Denied: ${pending.summary}"
+        )
+        if (!approved) {
+            val msg = "Action denied by user: ${pending.summary}"
+            onLogToolEvent(false, "Safety gate for live tool '${pending.summary}': denied")
+            return PendingResolutionOutcome(
+                approved = false,
+                summary = pending.summary,
+                success = false,
+                message = msg
+            )
+        }
+        val res = pending.perform()
+        onLogToolEvent(res.success, "Live tool ${pending.summary} (approved) -> ${res.message}")
+        return PendingResolutionOutcome(
+            approved = true,
+            summary = pending.summary,
+            success = res.success,
+            message = res.message
+        )
+    }
 
     suspend fun execute(call: LiveFunctionCall): LiveToolResponseItem {
         if (call.name != LiveToolDeclarations.TOOL_CONTINUOUS_SCROLL &&
             call.name != LiveToolDeclarations.TOOL_GET_PET_STATUS &&
             call.name != LiveToolDeclarations.TOOL_WAIT_FOR_UI &&
             call.name != LiveToolDeclarations.TOOL_START_SCREEN_SHARE &&
-            call.name != LiveToolDeclarations.TOOL_STOP_SCREEN_SHARE
+            call.name != LiveToolDeclarations.TOOL_STOP_SCREEN_SHARE &&
+            call.name != LiveToolDeclarations.TOOL_END_LIVE_CONVERSATION &&
+            call.name != LiveToolDeclarations.TOOL_VERIFY_APPROVAL_PIN &&
+            call.name != LiveToolDeclarations.TOOL_READ_NOTIFICATIONS
         ) {
             onStopContinuousScroll()
         }
         ensureBubbleModeIfPhoneAction(call.name)
 
         val resultMap = when (call.name) {
+            LiveToolDeclarations.TOOL_END_LIVE_CONVERSATION -> {
+                clearPendingSensitiveAction("Live session closed.")
+                onEndLiveSession()
+                onLogToolEvent(true, "Live tool end_live_conversation() -> closing Live session to idle")
+                linkedMapOf<String, Any?>(
+                    "success" to true,
+                    "closing" to true,
+                    "message" to "Ending Live conversation and returning pet to idle mode."
+                )
+            }
+
+            LiveToolDeclarations.TOOL_VERIFY_APPROVAL_PIN -> {
+                val candidatePin = (call.args["pin"] as? String).orEmpty()
+                handleVerifyApprovalPin(candidatePin)
+            }
+
+            LiveToolDeclarations.TOOL_READ_NOTIFICATIONS -> {
+                if (!isNotificationAccessEnabled()) {
+                    onLogToolEvent(false, "Live tool read_notifications() -> Notification Access not enabled")
+                    linkedMapOf<String, Any?>(
+                        "success" to false,
+                        "permission_missing" to true,
+                        "message" to "Notification Access is not enabled yet. Ask the user to enable PetAgent Notifications in App Checklist or Settings."
+                    )
+                } else {
+                    val limit = ((call.args["limit"] as? Number)?.toInt() ?: 15).coerceIn(1, 30)
+                    val filter = (call.args["filter"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                    val includeOngoing = (call.args["include_ongoing"] as? Boolean) ?: false
+                    val items = onReadNotifications(limit, filter, includeOngoing)
+                    onLogToolEvent(true, "Live tool read_notifications() -> ${items.size} item(s)")
+                    val formatted = items.map { n ->
+                        linkedMapOf<String, Any?>(
+                            "key" to n.key,
+                            "app" to n.appName,
+                            "package" to n.packageName,
+                            "title" to (n.title ?: ""),
+                            "text" to (n.text ?: ""),
+                            "sub_text" to (n.subText ?: ""),
+                            "category" to (n.category ?: ""),
+                            "post_time_ms" to n.postTimeMs,
+                            "ongoing" to n.isOngoing,
+                            "clearable" to n.isClearable
+                        )
+                    }
+                    linkedMapOf<String, Any?>(
+                        "success" to true,
+                        "count" to formatted.size,
+                        "notifications" to formatted,
+                        "message" to if (formatted.isEmpty()) {
+                            "No matching active notifications found."
+                        } else {
+                            "Found ${formatted.size} active notification(s)."
+                        }
+                    )
+                }
+            }
+
+            LiveToolDeclarations.TOOL_DISMISS_NOTIFICATION -> {
+                val target = (call.args["target"] as? String)?.trim().orEmpty()
+                if (!isNotificationAccessEnabled()) {
+                    linkedMapOf<String, Any?>(
+                        "success" to false,
+                        "permission_missing" to true,
+                        "message" to "Notification Access is not enabled yet."
+                    )
+                } else if (target.isEmpty()) {
+                    errorResult("Missing 'target' notification app, title, or key.")
+                } else {
+                    val (ok, msg) = onDismissNotification(target)
+                    onLogToolEvent(ok, "Live tool dismiss_notification($target) -> $msg")
+                    linkedMapOf<String, Any?>(
+                        "success" to ok,
+                        "message" to msg
+                    )
+                }
+            }
+
+            LiveToolDeclarations.TOOL_CLIPBOARD_ACTION -> {
+                val clipOp = (call.args["action"] as? String)?.trim()?.lowercase().orEmpty()
+                val text = (call.args["text"] as? String)
+                val idx = (call.args["index"] as? Number)?.toInt()
+                if (clipOp.isEmpty()) {
+                    errorResult("Missing 'action' ('copy', 'paste', 'cut', 'read', or 'clear').")
+                } else if (clipOp in setOf("paste", "cut") && isAccessibilityConnected()) {
+                    val decision = dummyDecision(
+                        action = LlmDecision.ACTION_TYPE_TEXT,
+                        index = idx,
+                        text = text,
+                        message = "Clipboard $clipOp"
+                    )
+                    executeWithSafety(decision, "clipboard_$clipOp") {
+                        actionPerformer.clipboardAction(clipOp, text, idx)
+                    }
+                } else {
+                    val res = actionPerformer.clipboardAction(clipOp, text, idx)
+                    onLogToolEvent(res.success, "Live tool clipboard_action($clipOp) -> ${res.message}")
+                    if (clipOp == "copy" || clipOp == "read" || clipOp == "clear") {
+                        linkedMapOf<String, Any?>(
+                            "success" to res.success,
+                            "action" to res.actionName,
+                            "clipboard_text" to if (clipOp == "read" && res.success) res.message else "",
+                            "message" to res.message
+                        )
+                    } else {
+                        errorResult(res.message)
+                    }
+                }
+            }
+
             LiveToolDeclarations.TOOL_ENTER_BLINDS_MODE -> {
                 val entered = onEnterBlindsMode()
                 onLogToolEvent(entered, "Live tool enter_blinds_mode() -> entered=$entered")
@@ -94,6 +274,8 @@ class LiveToolExecutor(
                     "is_tired" to stats.isTired,
                     "is_bored" to stats.isBored,
                     "accessibility_connected" to isAccessibilityConnected(),
+                    "notification_access_enabled" to isNotificationAccessEnabled(),
+                    "approval_pin_configured" to hasApprovalPin(),
                     "overlay_visible" to isOverlayVisible(),
                     "blinds_active" to isBlindsActive(),
                     "task_running" to isTaskRunning()
@@ -818,10 +1000,97 @@ class LiveToolExecutor(
             toolName == LiveToolDeclarations.TOOL_ADJUST_VOLUME ||
             toolName == LiveToolDeclarations.TOOL_ENTER_BLINDS_MODE ||
             toolName == LiveToolDeclarations.TOOL_STOP_PHONE_TASK ||
-            toolName == LiveToolDeclarations.TOOL_STOP_SCREEN_SHARE
+            toolName == LiveToolDeclarations.TOOL_STOP_SCREEN_SHARE ||
+            toolName == LiveToolDeclarations.TOOL_END_LIVE_CONVERSATION ||
+            toolName == LiveToolDeclarations.TOOL_VERIFY_APPROVAL_PIN ||
+            toolName == LiveToolDeclarations.TOOL_READ_NOTIFICATIONS ||
+            toolName == LiveToolDeclarations.TOOL_DISMISS_NOTIFICATION
         if (!keepBlinds && isBlindsActive()) {
             onExitBlindsMode()
         }
+    }
+
+    private suspend fun handleVerifyApprovalPin(candidatePin: String): Map<String, Any?> {
+        if (!hasApprovalPin()) {
+            return linkedMapOf(
+                "success" to false,
+                "pin_configured" to false,
+                "message" to "No Approval PIN is set in Settings. Ask the user to tap Approve on screen."
+            )
+        }
+
+        val loopPending = hasPendingLoopConfirmation()
+        val livePending = pendingSensitiveAction?.takeIf {
+            (System.currentTimeMillis() - it.createdAtMs) <= confirmationTimeoutMsProvider()
+        }
+        if (pendingSensitiveAction != null && livePending == null) {
+            pendingSensitiveAction = null
+            onClearExternalConfirmation("Confirmation timed out.")
+        }
+
+        if (!loopPending && livePending == null) {
+            return linkedMapOf(
+                "success" to false,
+                "no_pending_confirmation" to true,
+                "message" to "No sensitive action is currently waiting for approval."
+            )
+        }
+
+        val valid = candidatePin.isNotBlank() && verifyApprovalPin(candidatePin)
+        onLogToolEvent(valid, "Safety gate verbal PIN verification: matched=$valid")
+
+        if (!valid) {
+            if (livePending != null) {
+                livePending.failedPinAttempts++
+                val remaining = (MAX_PIN_ATTEMPTS - livePending.failedPinAttempts).coerceAtLeast(0)
+                if (remaining <= 0) {
+                    pendingSensitiveAction = null
+                    onClearExternalConfirmation("Denied after $MAX_PIN_ATTEMPTS wrong PIN attempts.")
+                    return linkedMapOf(
+                        "success" to false,
+                        "pin_valid" to false,
+                        "denied" to true,
+                        "message" to "Incorrect PIN $MAX_PIN_ATTEMPTS times. Action cancelled for safety."
+                    )
+                }
+                return linkedMapOf(
+                    "success" to false,
+                    "pin_valid" to false,
+                    "attempts_remaining" to remaining,
+                    "message" to "Incorrect PIN ($remaining attempt(s) left). Ask the user for the PIN again or tell them to tap Approve on screen."
+                )
+            }
+            return linkedMapOf(
+                "success" to false,
+                "pin_valid" to false,
+                "message" to "Incorrect PIN. Ask the user again or let them tap Approve on screen."
+            )
+        }
+
+        if (loopPending) {
+            onResolveLoopConfirmation(true)
+            return linkedMapOf(
+                "success" to true,
+                "pin_valid" to true,
+                "approved_loop_step" to true,
+                "message" to "PIN verified. Sensitive step approved and executing now."
+            )
+        }
+
+        val pending = livePending ?: return errorResult("Pending action expired.")
+        pendingSensitiveAction = null
+        onClearExternalConfirmation("PIN verified: ${pending.summary}")
+        val res = pending.perform()
+        onLogToolEvent(res.success, "Live tool ${pending.summary} (PIN verified) -> ${res.message}")
+        val result = actionResultWithPostScreen(
+            res = res,
+            maxSettleWaitMs = pending.maxSettleWaitMs,
+            typedAutocompleteQuery = pending.typedAutocompleteQuery,
+            beforePkg = pending.beforePkg,
+            beforeFp = pending.beforeFp
+        ).toMutableMap()
+        result["pin_valid"] = true
+        return result
     }
 
     private suspend fun executeWithSafety(
@@ -841,14 +1110,44 @@ class LiveToolExecutor(
         val safety = SensitiveActionPolicy.evaluate(decision, snapshot)
         if (safety.requiresConfirmation) {
             val reason = safety.reason ?: "Sensitive phone action detected."
-            val approved = requestManualConfirmation(summary, reason)
-            onLogToolEvent(approved, "Safety gate for live tool '$summary': approved=$approved")
-            if (!approved) {
+            val showExternal = onShowExternalConfirmation
+            if (showExternal != null) {
+                pendingSensitiveAction = PendingSensitiveAction(
+                    summary = summary,
+                    reason = reason,
+                    beforePkg = snapshot.packageName,
+                    beforeFp = snapshotFingerprint(snapshot),
+                    maxSettleWaitMs = maxSettleWaitMs,
+                    typedAutocompleteQuery = typedAutocompleteQuery,
+                    createdAtMs = System.currentTimeMillis(),
+                    perform = perform
+                )
+                showExternal(summary, reason)
+                val pinConfigured = hasApprovalPin()
+                onLogToolEvent(false, "Safety gate paused live tool '$summary' (pinConfigured=$pinConfigured)")
                 return linkedMapOf(
                     "success" to false,
+                    "awaiting_approval" to true,
                     "blocked_by_safety" to true,
-                    "message" to "Action cancelled: $reason User did not approve it manually."
+                    "pin_configured" to pinConfigured,
+                    "action_summary" to summary,
+                    "reason" to reason,
+                    "message" to if (pinConfigured) {
+                        "Sensitive action paused: $reason Ask the user verbally for their Approval PIN (or they can tap Approve on screen), then call verify_approval_pin(pin)."
+                    } else {
+                        "Sensitive action paused: $reason No Approval PIN is set in Settings—ask the user to tap Approve on screen."
+                    }
                 )
+            } else {
+                val approved = requestManualConfirmation(summary, reason)
+                onLogToolEvent(approved, "Safety gate for live tool '$summary': approved=$approved")
+                if (!approved) {
+                    return linkedMapOf(
+                        "success" to false,
+                        "blocked_by_safety" to true,
+                        "message" to "Action cancelled: $reason User did not approve it manually."
+                    )
+                }
             }
         }
         val res = perform()
@@ -1167,6 +1466,7 @@ class LiveToolExecutor(
 
     companion object {
         private const val MAX_REMEMBERED_SNAPSHOTS = 6
+        private const val MAX_PIN_ATTEMPTS = 3
     }
 
     private fun errorResult(msg: String): Map<String, Any?> = linkedMapOf(

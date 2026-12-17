@@ -66,6 +66,7 @@ import com.example.tamogachi.avatar.AvatarExpression
 import com.example.tamogachi.overlay.FloatingOverlayManager
 import com.example.tamogachi.service.AgentForegroundService
 import com.example.tamogachi.service.PetAccessibilityService
+import com.example.tamogachi.service.PetNotificationListenerService
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -187,6 +188,9 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
 
     @Volatile
     private var continuousScrollJob: Job? = null
+
+    @Volatile
+    private var gracefulLiveDisconnectJob: Job? = null
 
     @Volatile
     private var activeInputTranscriptId: Long? = null
@@ -344,6 +348,17 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                     val current = repo.currentSettings()
                     if (current.spokenTaskUpdates && current.voiceOutputEnabled) {
                         ttsManager.speak(text, current.speechSpeed, current.recognitionLanguage)
+                    }
+                },
+                onConfirmationRequested = { pending ->
+                    if (_voiceState.value.isLiveSessionActive) {
+                        val pinConfigured = repo.currentSettings().hasApprovalPin
+                        val hint = if (pinConfigured) {
+                            "[System update: Sensitive task step paused (${pending.actionSummary}: ${pending.reason}). Ask the user verbally for their Approval PIN (or tell them to tap Approve on screen). Call verify_approval_pin(pin) when spoken.]"
+                        } else {
+                            "[System update: Sensitive task step paused (${pending.actionSummary}: ${pending.reason}). No Approval PIN is set in Settings—tell the user to tap Approve on screen.]"
+                        }
+                        geminiLiveClient?.sendClientTextTurn(hint)
                     }
                 },
                 isLiveScreenSharingProvider = { _voiceState.value.isScreenSharing },
@@ -522,20 +537,41 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                 onStopScreenShare = { stopScreenShare(appCtx) },
                 onEnterBlindsMode = { enterBlindsMode(appCtx) },
                 onExitBlindsMode = { exitBlindsModeForPhoneAction() },
+                onEndLiveSession = { scheduleGracefulLiveDisconnect(appCtx) },
+                hasApprovalPin = { repo.currentSettings().hasApprovalPin },
+                verifyApprovalPin = { candidate -> repo.verifyApprovalPin(candidate) },
+                confirmationTimeoutMsProvider = { repo.currentSettings().confirmationTimeoutSeconds * 1000L },
+                hasPendingLoopConfirmation = {
+                    val state = controller.state.value
+                    state.phase == AgentLoopPhase.WAITING_CONFIRMATION && state.pendingConfirmation?.stepNumber != 0
+                },
+                onResolveLoopConfirmation = { approved -> controller.resolveConfirmation(approved) },
+                onShowExternalConfirmation = { summary, reason ->
+                    val snap = screenPerceiver.latestSnapshot()
+                    controller.showExternalConfirmation(
+                        actionSummary = summary,
+                        reason = reason,
+                        packageName = snap?.packageName,
+                        screenContext = snap?.packageName ?: "Live tool call"
+                    )
+                },
+                onClearExternalConfirmation = { statusMsg ->
+                    controller.clearExternalConfirmation(statusMsg)
+                },
+                isNotificationAccessEnabled = {
+                    PetNotificationListenerService.isEnabledInSystem(appCtx)
+                },
+                onReadNotifications = { limit, filter, includeOngoing ->
+                    PetNotificationListenerService.readNotifications(limit, filter, includeOngoing)
+                },
+                onDismissNotification = { target ->
+                    PetNotificationListenerService.dismissNotification(target)
+                },
                 onLocateVisualTarget = { target, screenshot, compact ->
                     llmClient.locateVisualTarget(target, screenshot, compact)
                 },
                 awaitUiSettled = { maxWaitMs -> awaitUiSettled(maxWaitMs) },
-                requestManualConfirmation = { summary, reason ->
-                    val snap = screenPerceiver.latestSnapshot()
-                    controller.requestExternalConfirmation(
-                        actionSummary = summary,
-                        reason = reason,
-                        packageName = snap?.packageName,
-                        screenContext = snap?.packageName ?: "Live tool call",
-                        timeoutSeconds = repo.currentSettings().confirmationTimeoutSeconds
-                    )
-                },
+                requestManualConfirmation = { _, _ -> false },
                 onLogToolEvent = { success, msg ->
                     appendLog("LIVE_TOOL", success, msg)
                 }
@@ -894,6 +930,9 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             return
         }
 
+        gracefulLiveDisconnectJob?.cancel()
+        gracefulLiveDisconnectJob = null
+
         _voiceState.update {
             it.copy(
                 livePhase = LiveSessionPhase.CONNECTING,
@@ -993,6 +1032,9 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     }
 
     internal fun stopLiveVoiceInternal() {
+        gracefulLiveDisconnectJob?.cancel()
+        gracefulLiveDisconnectJob = null
+        liveToolExecutor?.clearPendingSensitiveAction("Live voice stopped.")
         cancelContinuousScroll("Live voice stopped.")
         liveToolGeneration.incrementAndGet()
         synchronized(pendingToolQueueLock) {
@@ -1627,7 +1669,11 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                 com.example.tamogachi.agent.voice.LiveToolDeclarations.TOOL_STOP_SCREEN_SHARE,
                 com.example.tamogachi.agent.voice.LiveToolDeclarations.TOOL_ENTER_BLINDS_MODE,
                 com.example.tamogachi.agent.voice.LiveToolDeclarations.TOOL_EXIT_BLINDS_MODE,
-                com.example.tamogachi.agent.voice.LiveToolDeclarations.TOOL_STOP_PHONE_TASK
+                com.example.tamogachi.agent.voice.LiveToolDeclarations.TOOL_STOP_PHONE_TASK,
+                com.example.tamogachi.agent.voice.LiveToolDeclarations.TOOL_END_LIVE_CONVERSATION,
+                com.example.tamogachi.agent.voice.LiveToolDeclarations.TOOL_VERIFY_APPROVAL_PIN,
+                com.example.tamogachi.agent.voice.LiveToolDeclarations.TOOL_READ_NOTIFICATIONS,
+                com.example.tamogachi.agent.voice.LiveToolDeclarations.TOOL_DISMISS_NOTIFICATION
             )
 
             suspend fun executeOneQueuedCall(call: LiveFunctionCall) {
@@ -2172,7 +2218,47 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     }
 
     fun resolveConfirmation(approved: Boolean) {
+        val exec = liveToolExecutor
+        val state = loopController?.state?.value
+        if (exec != null && state?.pendingConfirmation?.stepNumber == 0) {
+            runtimeScope.launch {
+                val outcome = exec.resolvePendingSensitiveAction(approved)
+                if (outcome != null && _voiceState.value.isLiveSessionActive) {
+                    val note = if (outcome.approved) {
+                        "[System update: User tapped Approve; executed '${outcome.summary}' (${outcome.message}). Reply in 1-4 words.]"
+                    } else {
+                        "[System update: User tapped Deny; cancelled '${outcome.summary}'. Reply in 1-4 words.]"
+                    }
+                    geminiLiveClient?.sendClientTextTurn(note)
+                }
+            }
+            return
+        }
         loopController?.resolveConfirmation(approved)
+    }
+
+    private fun scheduleGracefulLiveDisconnect(appCtx: Context) {
+        if (gracefulLiveDisconnectJob?.isActive == true) return
+        gracefulLiveDisconnectJob = runtimeScope.launch {
+            // Allow the toolResponse to send and any short spoken "Bye!" audio to play out cleanly.
+            delay(500.milliseconds)
+            val deadlineMs = System.currentTimeMillis() + 3_500L
+            var quietStreak = 0
+            while (isActive && _voiceState.value.isLiveSessionActive && System.currentTimeMillis() < deadlineMs) {
+                val v = _voiceState.value
+                if (!v.isSpeaking && v.livePhase != LiveSessionPhase.EXECUTING_TOOL) {
+                    quietStreak++
+                    if (quietStreak >= 3) break
+                } else {
+                    quietStreak = 0
+                }
+                delay(200.milliseconds)
+            }
+            if (_voiceState.value.isLiveSessionActive) {
+                appendLog("LIVE_WS", true, "Closed Live session cleanly to idle after goodbye.")
+                stopLiveVoice(appCtx)
+            }
+        }
     }
 
     // --- Settings & Saved Runs ---
@@ -2183,6 +2269,21 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
 
     fun clearApiKey() {
         settingsRepository?.clearApiKey()
+    }
+
+    fun saveApprovalPin(rawPin: String) {
+        settingsRepository?.saveApprovalPin(rawPin)
+    }
+
+    fun clearApprovalPin() {
+        settingsRepository?.clearApprovalPin()
+    }
+
+    fun isNotificationAccessEnabled(context: Context): Boolean =
+        PetNotificationListenerService.isEnabledInSystem(context)
+
+    fun openNotificationAccessSettings(context: Context) {
+        PetNotificationListenerService.openSettings(context)
     }
 
     fun updateSettings(

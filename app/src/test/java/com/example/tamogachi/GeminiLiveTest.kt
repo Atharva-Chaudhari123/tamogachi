@@ -1415,4 +1415,206 @@ class GeminiLiveTest {
             assertEquals("Must rebind [3]->[8] (#search_query), NEVER tapping #player_overlays [3]", listOf(8), clickedIndices)
         }
     }
+
+    @Test
+    fun `bye bye disconnect, verbal approval pin, notifications, and clipboard tools work safely`() {
+        // 1. ApprovalPinMatcher spoken & spaced digit normalization
+        assertTrue(com.example.tamogachi.agent.safety.ApprovalPinMatcher.matches("4820", "four eight two zero"))
+        assertTrue(com.example.tamogachi.agent.safety.ApprovalPinMatcher.matches("0709", "oh seven zero nine"))
+        assertTrue(com.example.tamogachi.agent.safety.ApprovalPinMatcher.matches("1234", "ek do teen char"))
+        assertEquals(false, com.example.tamogachi.agent.safety.ApprovalPinMatcher.matches("1234", "9999"))
+        assertEquals(false, com.example.tamogachi.agent.safety.ApprovalPinMatcher.matches("1234", "no"))
+
+        // 2. NotificationFeedStore filtering & clearable matching
+        val notifStore = com.example.tamogachi.agent.perception.NotificationFeedStore()
+        notifStore.replaceAll(
+            listOf(
+                com.example.tamogachi.agent.perception.CapturedNotification(
+                    key = "k1",
+                    packageName = "com.whatsapp",
+                    appName = "WhatsApp",
+                    title = "Mom",
+                    text = "Call me later",
+                    subText = null,
+                    category = "msg",
+                    postTimeMs = 200L,
+                    isOngoing = false,
+                    isClearable = true
+                ),
+                com.example.tamogachi.agent.perception.CapturedNotification(
+                    key = "k2",
+                    packageName = "com.spotify.music",
+                    appName = "Spotify",
+                    title = "Playing",
+                    text = "Lo-fi",
+                    subText = null,
+                    category = "transport",
+                    postTimeMs = 300L,
+                    isOngoing = true,
+                    isClearable = false
+                )
+            )
+        )
+        assertEquals(1, notifStore.query(limit = 10, filter = null, includeOngoing = false).size)
+        assertEquals("k1", notifStore.findBestKeyForDismiss("whatsapp")?.key)
+
+        // 3. Tool declarations + end_live_conversation + challenge PIN + tap Approve + clipboard + read_notifications
+        val declNames = LiveToolDeclarations.buildFunctionDeclarations().map { it["name"] }.toSet()
+        assertTrue(LiveToolDeclarations.TOOL_END_LIVE_CONVERSATION in declNames)
+        assertTrue(LiveToolDeclarations.TOOL_VERIFY_APPROVAL_PIN in declNames)
+        assertTrue(LiveToolDeclarations.TOOL_READ_NOTIFICATIONS in declNames)
+        assertTrue(LiveToolDeclarations.TOOL_DISMISS_NOTIFICATION in declNames)
+        assertTrue(LiveToolDeclarations.TOOL_CLIPBOARD_ACTION in declNames)
+
+        var endedLiveCount = 0
+        var shownConfirmations = 0
+        var clearedConfirmations = 0
+        var executedSensitiveCount = 0
+        val clipCalls = mutableListOf<Triple<String, String?, Int?>>()
+
+        val snap = com.example.tamogachi.agent.model.ScreenSnapshot(
+            snapshotId = 501L,
+            timestampMs = 1L,
+            status = com.example.tamogachi.agent.model.PerceptionStatus.SUCCESS,
+            packageName = "com.android.settings",
+            windowTitle = "App info"
+        )
+        val perceiver = object : com.example.tamogachi.agent.perception.ScreenPerceiver {
+            override fun captureScreen() = snap
+            override fun latestSnapshot() = snap
+        }
+        val performer = object : com.example.tamogachi.agent.action.ActionPerformer {
+            override suspend fun performBack() = com.example.tamogachi.agent.model.ActionResult(true, "BACK", "ok")
+            override suspend fun performHome() = com.example.tamogachi.agent.model.ActionResult(true, "HOME", "ok")
+            override suspend fun performRecents() = com.example.tamogachi.agent.model.ActionResult(true, "RECENTS", "ok")
+            override suspend fun clickElementByIndex(index: Int) = com.example.tamogachi.agent.model.ActionResult(true, "CLICK", "ok")
+            override suspend fun tapAt(x: Float, y: Float) = com.example.tamogachi.agent.model.ActionResult(true, "TAP", "ok")
+            override suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long) =
+                com.example.tamogachi.agent.model.ActionResult(true, "SWIPE", "ok")
+            override suspend fun typeText(text: String) = com.example.tamogachi.agent.model.ActionResult(true, "TYPE", "ok")
+            override suspend fun scrollForward() = com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_F", "ok")
+            override suspend fun scrollBackward() = com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_B", "ok")
+            override suspend fun openApp(packageName: String): com.example.tamogachi.agent.model.ActionResult {
+                executedSensitiveCount++
+                return com.example.tamogachi.agent.model.ActionResult(true, "OPEN_APP", "Opened $packageName")
+            }
+            override suspend fun openSettingsPanel(settingKey: String) = com.example.tamogachi.agent.model.ActionResult(true, "PANEL", "ok")
+            override suspend fun clipboardAction(action: String, text: String?, index: Int?): com.example.tamogachi.agent.model.ActionResult {
+                clipCalls.add(Triple(action, text, index))
+                return com.example.tamogachi.agent.model.ActionResult(true, "CLIPBOARD", "clipboard ok")
+            }
+        }
+
+        val executor = com.example.tamogachi.agent.voice.LiveToolExecutor(
+            perceiver = perceiver,
+            actionPerformer = performer,
+            isAccessibilityConnected = { true },
+            isOverlayVisible = { true },
+            isTaskRunning = { false },
+            petStatsProvider = { PetStats() },
+            onStartAutonomousGoal = { true },
+            onStopAutonomousGoal = {},
+            onEndLiveSession = { endedLiveCount++ },
+            hasApprovalPin = { true },
+            verifyApprovalPin = { candidate ->
+                com.example.tamogachi.agent.safety.ApprovalPinMatcher.matches("4820", candidate)
+            },
+            onShowExternalConfirmation = { _, _ -> shownConfirmations++ },
+            onClearExternalConfirmation = { clearedConfirmations++ },
+            isNotificationAccessEnabled = { true },
+            onReadNotifications = { limit, filter, ongoing -> notifStore.query(limit, filter, ongoing) },
+            onDismissNotification = { key ->
+                notifStore.findBestKeyForDismiss(key)?.let {
+                    notifStore.remove(it.key)
+                    true to "Dismissed"
+                } ?: (false to "Not found")
+            },
+            requestManualConfirmation = { _, _ -> false },
+            onLogToolEvent = { _, _ -> }
+        )
+
+        kotlinx.coroutines.runBlocking {
+            // A. Sensitive action pauses with awaiting_approval=true (non-blocking)
+            val bankRes = executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall(
+                    "bank1",
+                    LiveToolDeclarations.TOOL_OPEN_APP,
+                    mapOf("package_name" to "com.phonepe.app")
+                )
+            )
+            @Suppress("UNCHECKED_CAST")
+            val bankOut = bankRes.response["output"] as Map<String, Any?>
+            assertEquals(false, bankOut["success"])
+            assertEquals(true, bankOut["awaiting_approval"])
+            assertEquals(true, bankOut["pin_configured"])
+            assertEquals(1, shownConfirmations)
+            assertEquals(0, executedSensitiveCount)
+
+            // B. Wrong spoken PIN is rejected and action stays paused
+            val badPinRes = executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall(
+                    "pin_bad",
+                    LiveToolDeclarations.TOOL_VERIFY_APPROVAL_PIN,
+                    mapOf("pin" to "1111")
+                )
+            )
+            @Suppress("UNCHECKED_CAST")
+            val badOut = badPinRes.response["output"] as Map<String, Any?>
+            assertEquals(false, badOut["pin_valid"])
+            assertEquals(2, badOut["attempts_remaining"])
+            assertEquals(0, executedSensitiveCount)
+
+            // C. Correct spoken PIN unlocks and runs pending action immediately
+            val goodPinRes = executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall(
+                    "pin_ok",
+                    LiveToolDeclarations.TOOL_VERIFY_APPROVAL_PIN,
+                    mapOf("pin" to "four eight two zero")
+                )
+            )
+            @Suppress("UNCHECKED_CAST")
+            val goodOut = goodPinRes.response["output"] as Map<String, Any?>
+            assertEquals(true, goodOut["success"])
+            assertEquals(true, goodOut["pin_valid"])
+            assertEquals(1, executedSensitiveCount)
+            assertEquals(1, clearedConfirmations)
+
+            // D. Physical Approve button tap also executes a paused sensitive action
+            executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall(
+                    "bank2",
+                    LiveToolDeclarations.TOOL_OPEN_APP,
+                    mapOf("package_name" to "com.google.android.apps.nbu.paisa.user")
+                )
+            )
+            val manualOutcome = executor.resolvePendingSensitiveAction(true)
+            assertEquals(true, manualOutcome?.approved)
+            assertEquals(2, executedSensitiveCount)
+
+            // E. Notifications read + clipboard copy + bye-bye disconnect
+            val notifRes = executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall("n1", LiveToolDeclarations.TOOL_READ_NOTIFICATIONS)
+            )
+            @Suppress("UNCHECKED_CAST")
+            val notifOut = notifRes.response["output"] as Map<String, Any?>
+            assertEquals(1, notifOut["count"])
+
+            executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall(
+                    "clip1",
+                    LiveToolDeclarations.TOOL_CLIPBOARD_ACTION,
+                    mapOf("action" to "copy", "text" to "Hello")
+                )
+            )
+            assertEquals(listOf(Triple("copy", "Hello", null)), clipCalls)
+
+            val byeRes = executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall("bye1", LiveToolDeclarations.TOOL_END_LIVE_CONVERSATION)
+            )
+            @Suppress("UNCHECKED_CAST")
+            val byeOut = byeRes.response["output"] as Map<String, Any?>
+            assertEquals(true, byeOut["closing"])
+            assertEquals(1, endedLiveCount)
+        }
+    }
 }

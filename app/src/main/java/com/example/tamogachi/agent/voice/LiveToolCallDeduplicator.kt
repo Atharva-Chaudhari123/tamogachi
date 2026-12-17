@@ -151,7 +151,10 @@ class LiveToolCallDeduplicator(
             LiveToolDeclarations.TOOL_FIND_ON_SCREEN,
             LiveToolDeclarations.TOOL_GET_SCREEN_STATE,
             LiveToolDeclarations.TOOL_WAIT_FOR_UI,
-            LiveToolDeclarations.TOOL_GET_PET_STATUS -> REPEATABLE_BURST_COOLDOWN_MS
+            LiveToolDeclarations.TOOL_GET_PET_STATUS,
+            LiveToolDeclarations.TOOL_READ_NOTIFICATIONS,
+            LiveToolDeclarations.TOOL_VERIFY_APPROVAL_PIN,
+            LiveToolDeclarations.TOOL_END_LIVE_CONVERSATION -> REPEATABLE_BURST_COOLDOWN_MS
 
             else -> STATEFUL_ACTION_COOLDOWN_MS
         }
@@ -164,6 +167,11 @@ class LiveToolCallDeduplicator(
             if (cleanName == LiveToolDeclarations.TOOL_TYPE_TEXT) {
                 // Ignore optional submit flag differences when deduplicating identical typed text bursts.
                 return "$cleanName|{text=${canonicalValue(args["text"])}}"
+            }
+            if (cleanName == LiveToolDeclarations.TOOL_VERIFY_APPROVAL_PIN) {
+                // Avoid retaining raw spoken/typed PIN digits in deduplication signature keys.
+                val pinHash = canonicalValue(args["pin"]).hashCode()
+                return "$cleanName|{pinHash=$pinHash}"
             }
             if (args.isEmpty()) return "$cleanName|{}"
             val sorted = args.entries

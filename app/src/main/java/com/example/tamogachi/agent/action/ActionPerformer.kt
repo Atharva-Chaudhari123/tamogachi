@@ -68,4 +68,11 @@ interface ActionPerformer {
 
     suspend fun submitOrPressEnter(): ActionResult =
         ActionResult(false, "PRESS_ENTER", "IME submit not implemented.")
+
+    suspend fun clipboardAction(
+        action: String,
+        text: String? = null,
+        index: Int? = null
+    ): ActionResult =
+        ActionResult(false, "CLIPBOARD($action)", "Clipboard action not implemented.")
 }

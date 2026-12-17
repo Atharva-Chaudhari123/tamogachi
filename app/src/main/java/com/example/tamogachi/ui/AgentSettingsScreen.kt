@@ -34,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -48,6 +49,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.tamogachi.agent.AgentRuntime
 import com.example.tamogachi.agent.config.AgentSettings
 import java.util.Locale
@@ -59,9 +63,14 @@ fun AgentSettingsScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val settings by AgentRuntime.settings.collectAsState()
 
     var apiKeyInput by remember { mutableStateOf("") }
+    var approvalPinInput by remember { mutableStateOf("") }
+    var hasNotificationAccess by remember {
+        mutableStateOf(AgentRuntime.isNotificationAccessEnabled(context))
+    }
     var modelNameInput by remember(settings.modelName) { mutableStateOf(settings.modelName) }
     var liveModelNameInput by remember(settings.liveModelName) { mutableStateOf(settings.liveModelName) }
     var liveVoiceName by remember(settings.liveVoiceName) { mutableStateOf(settings.liveVoiceName) }
@@ -96,6 +105,16 @@ fun AgentSettingsScreen(
         mutableStateOf(settings.autoBlindsTimeoutSeconds.toString())
     }
     var statusBanner by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasNotificationAccess = AgentRuntime.isNotificationAccessEnabled(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     var hasNotificationPermission by remember {
         mutableStateOf(
@@ -226,6 +245,78 @@ fun AgentSettingsScreen(
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Text("Clear Key")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Encrypted Approval PIN Card
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                )
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Voice Approval PIN",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (settings.hasApprovalPin) {
+                            "Status: Approval PIN saved (encrypted with AndroidKeyStore AES-256-GCM). Speak your PIN or tap Approve for sensitive actions."
+                        } else {
+                            "Status: Not set. Set a 4–8 digit PIN so PetAgent asks you verbally instead of requiring a screen tap."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (settings.hasApprovalPin) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                    OutlinedTextField(
+                        value = approvalPinInput,
+                        onValueChange = { approvalPinInput = it.filter(Char::isDigit).take(12) },
+                        label = { Text("Enter 4–8 digit Approval PIN") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                val trimmed = approvalPinInput.trim()
+                                if (trimmed.length < 4) {
+                                    statusBanner = "Enter at least 4 digits for the Approval PIN."
+                                } else {
+                                    AgentRuntime.saveApprovalPin(trimmed)
+                                    approvalPinInput = ""
+                                    statusBanner = "Approval PIN encrypted and saved."
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Save PIN")
+                        }
+                        if (settings.hasApprovalPin) {
+                            OutlinedButton(
+                                onClick = {
+                                    AgentRuntime.clearApprovalPin()
+                                    statusBanner = "Stored Approval PIN cleared."
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Clear PIN")
                             }
                         }
                     }
@@ -579,6 +670,43 @@ fun AgentSettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Save Model, Loop & Voice Settings")
+                    }
+                }
+            }
+
+            // Notification Reading Access Card (NotificationListenerService)
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                )
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Notification Reading & Dismiss Access",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (hasNotificationAccess) {
+                            "Enabled: PetAgent can read and dismiss notifications on request."
+                        } else {
+                            "Disabled: Enable 'PetAgent Notifications' in Notification Access so PetAgent can read messages and alerts across apps."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (hasNotificationAccess) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                    FilledTonalButton(
+                        onClick = { AgentRuntime.openNotificationAccessSettings(context) }
+                    ) {
+                        Text(if (hasNotificationAccess) "Manage Notification Access" else "Enable Notification Access")
                     }
                 }
             }

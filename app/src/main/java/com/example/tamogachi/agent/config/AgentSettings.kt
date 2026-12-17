@@ -24,7 +24,8 @@ data class AgentSettings(
     val conversationMemoryEnabled: Boolean = true,
     val autoBlindsEnabled: Boolean = true,
     val autoBlindsTimeoutSeconds: Int = DEFAULT_AUTO_BLINDS_TIMEOUT_SECONDS,
-    val hasApiKey: Boolean = false
+    val hasApiKey: Boolean = false,
+    val hasApprovalPin: Boolean = false
 ) {
     companion object {
         const val DEFAULT_MODEL_NAME = "gemini-3.8-flash"
@@ -79,6 +80,19 @@ class AgentSettingsRepository(context: Context) {
 
     fun clearApiKey() {
         secureKeyStore.clearApiKey()
+        refresh()
+    }
+
+    fun saveApprovalPin(rawPin: String) {
+        secureKeyStore.saveApprovalPin(rawPin)
+        refresh()
+    }
+
+    fun verifyApprovalPin(candidatePin: String): Boolean =
+        secureKeyStore.verifyApprovalPin(candidatePin)
+
+    fun clearApprovalPin() {
+        secureKeyStore.clearApprovalPin()
         refresh()
     }
 
@@ -202,6 +216,7 @@ class AgentSettingsRepository(context: Context) {
             AgentSettings.MAX_AUTO_BLINDS_TIMEOUT_SECONDS
         )
         val hasKey = secureKeyStore.hasApiKey()
+        val hasPin = secureKeyStore.hasApprovalPin()
 
         return AgentSettings(
             modelName = model,
@@ -219,7 +234,8 @@ class AgentSettingsRepository(context: Context) {
             conversationMemoryEnabled = memoryEnabled,
             autoBlindsEnabled = autoBlinds,
             autoBlindsTimeoutSeconds = blindsTimeout,
-            hasApiKey = hasKey
+            hasApiKey = hasKey,
+            hasApprovalPin = hasPin
         )
     }
 

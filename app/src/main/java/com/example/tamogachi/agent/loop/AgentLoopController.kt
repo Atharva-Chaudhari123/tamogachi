@@ -104,6 +104,7 @@ class AgentLoopController(
     private val isOverlayVisibleProvider: () -> Boolean = { false },
     private val onTaskOutcome: (AgentLoopPhase) -> Unit = {},
     private val onSpeakTaskUpdate: (String) -> Unit = {},
+    private val onConfirmationRequested: (PendingConfirmation) -> Unit = {},
     private val isLiveScreenSharingProvider: () -> Boolean = { false },
     private val awaitUiSettled: suspend (maxWaitMs: Long) -> Unit = { maxWait ->
         delay(minOf(DEFAULT_STEP_SETTLE_MS, maxWait).milliseconds)
@@ -197,15 +198,15 @@ class AgentLoopController(
     }
 
     /**
-     * Pauses a live tool call for explicit manual user approval on the overlay/console UI.
+     * Surfaces an approval card on the overlay/console UI for an external Live tool challenge
+     * without blocking the Live WebSocket worker coroutine (allowing verbal PIN or tap Approve).
      */
-    suspend fun requestExternalConfirmation(
+    fun showExternalConfirmation(
         actionSummary: String,
         reason: String,
         packageName: String?,
-        screenContext: String,
-        timeoutSeconds: Int
-    ): Boolean {
+        screenContext: String
+    ) {
         val pending = PendingConfirmation(
             stepNumber = 0,
             actionSummary = actionSummary,
@@ -214,10 +215,6 @@ class AgentLoopController(
             screenContext = screenContext,
             agentMessage = reason
         )
-        val deferred = CompletableDeferred<Boolean>()
-        activeConfirmation?.cancel()
-        activeConfirmation = deferred
-
         _state.update {
             it.copy(
                 phase = AgentLoopPhase.WAITING_CONFIRMATION,
@@ -230,22 +227,18 @@ class AgentLoopController(
         if (!isOverlayVisibleProvider()) {
             onRequestForegroundForConfirmation()
         }
+    }
 
-        val result = withTimeoutOrNull(timeoutSeconds.coerceIn(10, 300).seconds) {
-            deferred.await()
-        } ?: false
-        activeConfirmation = null
-
+    fun clearExternalConfirmation(statusMessage: String) {
         _state.update { current ->
             current.copy(
                 phase = if (current.isRunning) current.phase else AgentLoopPhase.IDLE,
                 emotion = AgentEmotion.IDLE,
-                statusMessage = if (result) "Approved: $actionSummary" else "Denied: $actionSummary",
+                statusMessage = statusMessage,
                 pendingConfirmation = null
             )
         }
         onRunFinished()
-        return result
     }
 
     private suspend fun executeLoop(
@@ -432,6 +425,7 @@ class AgentLoopController(
                         "Approval needed (Step $step/$maxSteps)",
                         reasonText
                     )
+                    onConfirmationRequested(pending)
                     onSpeakTaskUpdate("Please check the panel for approval.")
                     if (!isOverlayVisibleProvider()) {
                         onRequestForegroundForConfirmation()

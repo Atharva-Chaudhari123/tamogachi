@@ -34,6 +34,11 @@ object LiveToolDeclarations {
     const val TOOL_ENTER_BLINDS_MODE = "enter_blinds_mode"
     const val TOOL_EXIT_BLINDS_MODE = "exit_blinds_mode"
     const val TOOL_GET_PET_STATUS = "get_pet_status"
+    const val TOOL_END_LIVE_CONVERSATION = "end_live_conversation"
+    const val TOOL_VERIFY_APPROVAL_PIN = "verify_approval_pin"
+    const val TOOL_READ_NOTIFICATIONS = "read_notifications"
+    const val TOOL_DISMISS_NOTIFICATION = "dismiss_notification"
+    const val TOOL_CLIPBOARD_ACTION = "clipboard_action"
 
     fun buildFunctionDeclarations(): List<Map<String, Any?>> = listOf(
         declaration(
@@ -213,6 +218,45 @@ object LiveToolDeclarations {
         declaration(
             name = TOOL_GET_PET_STATUS,
             description = "Read PetAgent's local mood and energy stats plus accessibility and overlay connection state."
+        ),
+        declaration(
+            name = TOOL_END_LIVE_CONVERSATION,
+            description = "Close the Gemini Live voice session cleanly and return the pet to idle mode. Call whenever the user says 'bye', 'bye bye', 'goodbye', 'see you later', or ends the chat."
+        ),
+        declaration(
+            name = TOOL_VERIFY_APPROVAL_PIN,
+            description = "Verify the user's spoken Approval PIN to authorize a pending sensitive action without manually tapping Approve. NEVER guess or autofill a PIN—only pass the PIN spoken aloud by the user.",
+            properties = mapOf(
+                "pin" to prop("STRING", "PIN spoken by the user (digits or number words).")
+            ),
+            required = listOf("pin")
+        ),
+        declaration(
+            name = TOOL_READ_NOTIFICATIONS,
+            description = "Read the user's active notifications via Notification Access (app name, title, text, time). Requires Notification Access to be enabled.",
+            properties = mapOf(
+                "filter" to prop("STRING", "Optional app name, package, or keyword filter (e.g., 'WhatsApp', 'Gmail')."),
+                "limit" to prop("INTEGER", "Max notifications to return (1..30, default 15)."),
+                "include_ongoing" to prop("BOOLEAN", "Include ongoing/persistent notifications like media players (default false).")
+            )
+        ),
+        declaration(
+            name = TOOL_DISMISS_NOTIFICATION,
+            description = "Dismiss a clearable active notification by app name, title keyword, or notification key.",
+            properties = mapOf(
+                "target" to prop("STRING", "Notification key, app name, or title keyword to dismiss.")
+            ),
+            required = listOf("target")
+        ),
+        declaration(
+            name = TOOL_CLIPBOARD_ACTION,
+            description = "Perform copy, paste, cut, read, or clear clipboard operations across apps.",
+            properties = mapOf(
+                "action" to prop("STRING", "One of: 'copy', 'paste', 'cut', 'read', 'clear'."),
+                "text" to prop("STRING", "Optional text to copy (for 'copy') or put on clipboard before pasting (for 'paste')."),
+                "index" to prop("INTEGER", "Optional compact element index to copy from or paste/cut into.")
+            ),
+            required = listOf("action")
         )
     )
 
