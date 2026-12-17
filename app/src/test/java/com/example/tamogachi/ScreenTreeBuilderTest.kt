@@ -237,4 +237,51 @@ class ScreenTreeBuilderTest {
         val match = com.example.tamogachi.agent.perception.ElementTextMatcher.findBestMatch(elements, "Pune")
         assertEquals(1, match?.index)
     }
+
+    @Test
+    fun `youtube player_overlays gets descriptive miniplayer vs fullscreen labels instead of null`() {
+        fun rawOverlay(bounds: ElementBounds, desc: String? = null, viewId: String = "com.google.android.youtube:id/player_overlays") =
+            RawNode(
+                depth = 2,
+                className = "android.view.ViewGroup",
+                viewId = viewId,
+                rawText = null,
+                contentDescription = desc,
+                hintText = null,
+                bounds = bounds,
+                isClickable = true,
+                isLongClickable = false,
+                isEditable = false,
+                isScrollable = false,
+                isFocused = false,
+                isCheckable = false,
+                isChecked = false,
+                isEnabled = true,
+                isVisibleToUser = true,
+                isPassword = false,
+                inputType = InputType.TYPE_NULL,
+                handle = "node"
+            )
+
+        val miniBuilt = ScreenTreeBuilder.build(
+            snapshotId = 10L,
+            timestampMs = 10L,
+            packageName = "com.google.android.youtube",
+            windowTitle = "YouTube",
+            rawNodes = listOf(
+                rawOverlay(ElementBounds(555, 1910, 1059, 2193), desc = "Minimised player", viewId = "com.google.android.youtube:id/floaty_bar_controls_view"),
+                rawOverlay(ElementBounds(555, 1910, 1059, 2193))
+            )
+        )
+        assertEquals("Minimised player overlay (tapping expands video)", miniBuilt.snapshot.compactElements[1].label)
+
+        val fullBuilt = ScreenTreeBuilder.build(
+            snapshotId = 11L,
+            timestampMs = 11L,
+            packageName = "com.google.android.youtube",
+            windowTitle = "YouTube",
+            rawNodes = listOf(rawOverlay(ElementBounds(0, 83, 1080, 691)))
+        )
+        assertEquals("Video player overlay (tap for controls)", fullBuilt.snapshot.compactElements[0].label)
+    }
 }

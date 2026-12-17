@@ -1276,4 +1276,143 @@ class GeminiLiveTest {
             assertTrue((recentsOut["screen_compact_after"] as String).contains("Close all"))
         }
     }
+
+    @Test
+    fun `youtube miniplayer settles before press_back returns and guards shifted search_query index`() {
+        fun el(
+            idx: Int,
+            type: String,
+            label: String?,
+            viewId: String?,
+            bounds: com.example.tamogachi.agent.model.ElementBounds,
+            clickable: Boolean = true
+        ) = com.example.tamogachi.agent.model.CompactElement(
+            index = idx,
+            shortType = type,
+            label = label,
+            viewIdShort = viewId,
+            bounds = bounds,
+            isClickable = clickable,
+            isEditable = false,
+            isScrollable = false,
+            isFocused = false,
+            isCheckable = false,
+            isChecked = false,
+            isEnabled = true,
+            isPassword = false
+        )
+
+        val miniBounds = com.example.tamogachi.agent.model.ElementBounds(555, 1910, 1059, 2193)
+        val searchBounds = com.example.tamogachi.agent.model.ElementBounds(147, 104, 723, 188)
+
+        val watchFullSnap = com.example.tamogachi.agent.model.ScreenSnapshot(
+            snapshotId = 400L,
+            timestampMs = 1L,
+            status = com.example.tamogachi.agent.model.PerceptionStatus.SUCCESS,
+            packageName = "com.google.android.youtube",
+            windowTitle = "YouTube",
+            compactElements = listOf(
+                el(0, "FrameLayout", "Video player", "watch_player", com.example.tamogachi.agent.model.ElementBounds(0, 83, 1080, 691), clickable = false),
+                el(1, "ViewGroup", "Video player overlay (tap for controls)", "player_overlays", com.example.tamogachi.agent.model.ElementBounds(0, 83, 1080, 691))
+            )
+        )
+        // Transient mid-inflation snapshot (#25 style): mini watch box exists, no modern_miniplayer_close yet, search_query is [3].
+        val transientMiniSnap = com.example.tamogachi.agent.model.ScreenSnapshot(
+            snapshotId = 401L,
+            timestampMs = 2L,
+            status = com.example.tamogachi.agent.model.PerceptionStatus.SUCCESS,
+            packageName = "com.google.android.youtube",
+            windowTitle = "YouTube",
+            compactElements = listOf(
+                el(0, "FrameLayout", "Video player", "watch_player", miniBounds, clickable = false),
+                el(1, "ViewGroup", "Minimised player overlay (tapping expands video)", "player_overlays", miniBounds),
+                el(2, "ImageButton", "Navigate up", null, com.example.tamogachi.agent.model.ElementBounds(0, 83, 147, 209)),
+                el(3, "TextView", "Java tutorial", "search_query", searchBounds)
+            )
+        )
+        // Settled miniplayer snapshot (#26 style): modern_miniplayer_close inflated, #search_query moved to [8], #player_overlays at [3].
+        val settledMiniSnap = com.example.tamogachi.agent.model.ScreenSnapshot(
+            snapshotId = 402L,
+            timestampMs = 3L,
+            status = com.example.tamogachi.agent.model.PerceptionStatus.SUCCESS,
+            packageName = "com.google.android.youtube",
+            windowTitle = "YouTube",
+            compactElements = listOf(
+                el(0, "SeekBar", "2:46", "floaty_bar_time_bar_view", miniBounds),
+                el(1, "FrameLayout", "Minimised player", "floaty_bar_controls_view", miniBounds),
+                el(2, "FrameLayout", "Video player", "watch_player", miniBounds, clickable = false),
+                el(3, "ViewGroup", "Minimised player overlay (tapping expands video)", "player_overlays", miniBounds),
+                el(4, "ViewGroup", "Minimised player", null, miniBounds, clickable = false),
+                el(5, "ImageView", "Play video", "modern_miniplayer_overlay_action_button", miniBounds),
+                el(6, "ImageView", "Close minimised player", "modern_miniplayer_close", miniBounds),
+                el(7, "ImageButton", "Navigate up", null, com.example.tamogachi.agent.model.ElementBounds(0, 83, 147, 209)),
+                el(8, "TextView", "Java tutorial", "search_query", searchBounds)
+            )
+        )
+
+        var readsAfterBack = 0
+        var settledPhase = false
+        val clickedIndices = mutableListOf<Int>()
+        val perceiver = object : com.example.tamogachi.agent.perception.ScreenPerceiver {
+            override fun captureScreen(): com.example.tamogachi.agent.model.ScreenSnapshot {
+                if (settledPhase) return settledMiniSnap
+                readsAfterBack++
+                return if (readsAfterBack == 1) transientMiniSnap else settledMiniSnap
+            }
+            override fun latestSnapshot() = if (settledPhase) settledMiniSnap else watchFullSnap
+        }
+        val performer = object : com.example.tamogachi.agent.action.ActionPerformer {
+            override suspend fun performBack() = com.example.tamogachi.agent.model.ActionResult(true, "BACK", "ok")
+            override suspend fun performHome() = com.example.tamogachi.agent.model.ActionResult(true, "HOME", "ok")
+            override suspend fun performRecents() = com.example.tamogachi.agent.model.ActionResult(true, "RECENTS", "ok")
+            override suspend fun clickElementByIndex(index: Int): com.example.tamogachi.agent.model.ActionResult {
+                clickedIndices.add(index)
+                return com.example.tamogachi.agent.model.ActionResult(true, "CLICK($index)", "ok")
+            }
+            override suspend fun tapAt(x: Float, y: Float) = com.example.tamogachi.agent.model.ActionResult(true, "TAP", "ok")
+            override suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long) =
+                com.example.tamogachi.agent.model.ActionResult(true, "SWIPE", "ok")
+            override suspend fun typeText(text: String) = com.example.tamogachi.agent.model.ActionResult(true, "TYPE", "ok")
+            override suspend fun scrollForward() = com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_F", "ok")
+            override suspend fun scrollBackward() = com.example.tamogachi.agent.model.ActionResult(true, "SCROLL_B", "ok")
+            override suspend fun openApp(packageName: String) = com.example.tamogachi.agent.model.ActionResult(true, "OPEN", "ok")
+            override suspend fun openSettingsPanel(settingKey: String) = com.example.tamogachi.agent.model.ActionResult(true, "PANEL", "ok")
+        }
+
+        val executor = com.example.tamogachi.agent.voice.LiveToolExecutor(
+            perceiver = perceiver,
+            actionPerformer = performer,
+            isAccessibilityConnected = { true },
+            isOverlayVisible = { true },
+            isTaskRunning = { false },
+            petStatsProvider = { PetStats() },
+            onStartAutonomousGoal = { true },
+            onStopAutonomousGoal = {},
+            requestManualConfirmation = { _, _ -> true },
+            onLogToolEvent = { _, _ -> }
+        )
+
+        kotlinx.coroutines.runBlocking {
+            // 1. press_back must wait past the transient miniplayer state and return settledMiniSnap (402).
+            val backRes = executor.execute(com.example.tamogachi.agent.voice.LiveFunctionCall("b1", LiveToolDeclarations.TOOL_PRESS_BACK))
+            @Suppress("UNCHECKED_CAST")
+            val backOut = backRes.response["output"] as Map<String, Any?>
+            assertEquals(402L, backOut["snapshot_id"])
+            assertTrue((backOut["screen_compact_after"] as String).contains("Close minimised player"))
+
+            // 2. If click_element targets [3] with expected_label='Java tutorial', it rebinds [3]->[8] instead of tapping #player_overlays.
+            settledPhase = true
+            val reboundClick = executor.execute(
+                com.example.tamogachi.agent.voice.LiveFunctionCall(
+                    "c1",
+                    LiveToolDeclarations.TOOL_CLICK_ELEMENT,
+                    mapOf("index" to 3, "expected_label" to "Java tutorial", "snapshot_id" to 402)
+                )
+            )
+            @Suppress("UNCHECKED_CAST")
+            val clickOut = reboundClick.response["output"] as Map<String, Any?>
+            assertEquals(true, clickOut["success"])
+            assertEquals("Must rebind [3]->[8] (#search_query), NEVER tapping #player_overlays [3]", listOf(8), clickedIndices)
+        }
+    }
 }

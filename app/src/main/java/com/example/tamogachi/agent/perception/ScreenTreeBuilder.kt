@@ -85,6 +85,16 @@ object ScreenTreeBuilder {
             )
         }
 
+        val hasMiniplayerContext = rawNodes.any { raw ->
+            raw.isVisibleToUser && (
+                raw.viewId?.endsWith("floaty_bar_controls_view") == true ||
+                    raw.viewId?.endsWith("modern_miniplayer_close") == true ||
+                    raw.viewId?.endsWith("floaty_bar_time_bar_view") == true ||
+                    raw.contentDescription?.contains("minimised player", ignoreCase = true) == true ||
+                    raw.contentDescription?.contains("minimized player", ignoreCase = true) == true
+                )
+        }
+
         val allElements = ArrayList<ScreenElement>(rawNodes.size)
         val compactElements = mutableListOf<CompactElement>()
         val compactHandles = mutableMapOf<Int, T>()
@@ -121,8 +131,8 @@ object ScreenTreeBuilder {
 
             if (isUsefulForCompact(element)) {
                 val index = compactElements.size
-                val label = pickCompactLabel(element)
                 val shortId = raw.viewId?.substringAfterLast('/')
+                val label = pickCompactLabel(element, shortId, hasMiniplayerContext)
                 compactElements.add(
                     CompactElement(
                         index = index,
@@ -191,7 +201,11 @@ object ScreenTreeBuilder {
         return hasLabel || isInteractive
     }
 
-    private fun pickCompactLabel(element: ScreenElement): String? {
+    private fun pickCompactLabel(
+        element: ScreenElement,
+        shortId: String?,
+        hasMiniplayerContext: Boolean
+    ): String? {
         if (element.isPassword) {
             // Never surface password field text; only show accessibility label or hint if helpful.
             return element.contentDescription ?: element.hintText
@@ -207,6 +221,16 @@ object ScreenTreeBuilder {
             !element.text.isNullOrBlank() -> element.text
             !element.contentDescription.isNullOrBlank() -> element.contentDescription
             !element.hintText.isNullOrBlank() -> "hint:${element.hintText}"
+            shortId == "player_overlays" -> {
+                val isMiniplayerOverlay = hasMiniplayerContext ||
+                    (element.bounds.top >= 800 && element.bounds.height in 1..650)
+                if (isMiniplayerOverlay) {
+                    "Minimised player overlay (tapping expands video)"
+                } else {
+                    "Video player overlay (tap for controls)"
+                }
+            }
+            shortId == "floaty_bar_controls_view" -> "Minimised player"
             else -> null
         }
     }

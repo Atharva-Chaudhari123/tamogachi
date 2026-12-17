@@ -333,9 +333,8 @@ class LiveToolExecutor(
                     errorResult("Invalid or missing element index.")
                 } else {
                     val presentedSnap = snapshotById(snapshotId)
-                    val expectedLabel = explicitLabel ?: presentedSnap
-                        ?.compactElements
-                        ?.getOrNull(idx)
+                    val presentedEl = presentedSnap?.compactElements?.getOrNull(idx)
+                    val expectedLabel = explicitLabel ?: presentedEl
                         ?.label
                         ?.trim()
                         ?.takeIf { it.isNotEmpty() }
@@ -347,7 +346,13 @@ class LiveToolExecutor(
                     )
                     val summaryLabel = expectedLabel?.let { ", '$it'" }.orEmpty()
                     executeWithSafety(decision, "click_element($idx$summaryLabel)") {
-                        performSafeIndexClick(idx, expectedLabel, presentedSnap)
+                        performSafeIndexClick(
+                            idx = idx,
+                            expectedLabel = expectedLabel,
+                            presentedSnap = presentedSnap,
+                            presentedEl = presentedEl,
+                            hasExplicitLabel = explicitLabel != null
+                        )
                     }
                 }
             }
@@ -913,6 +918,14 @@ class LiveToolExecutor(
                 maxWaitMs = asyncBudget,
                 requireChange = typedAutocompleteQuery == null
             )
+        } else if (isTransientMiniplayer(after)) {
+            // Wait briefly for YouTube miniplayer controls (#modern_miniplayer_close) to finish inflating so indices don't shift right after return.
+            after = awaitDynamicResults(
+                baseline = after,
+                queryHint = null,
+                maxWaitMs = 750L,
+                requireChange = true
+            )
         } else if (expectPackageTransition && beforePkg != null && after.packageName == beforePkg) {
             // Wait past app-launch / Home-closing animation until the target window lands.
             after = awaitDynamicResults(
@@ -942,10 +955,25 @@ class LiveToolExecutor(
         )
     }
 
+    private fun isTransientMiniplayer(snapshot: ScreenSnapshot): Boolean {
+        if (snapshot.packageName != "com.google.android.youtube") return false
+        val hasMiniWatchBox = snapshot.compactElements.any { el ->
+            el.viewIdShort == "watch_player" && el.bounds.top >= 800 && el.bounds.height in 1..650
+        }
+        val hasCloseButton = snapshot.compactElements.any { el ->
+            el.viewIdShort == "modern_miniplayer_close" ||
+                el.label?.contains("close minimised player", ignoreCase = true) == true ||
+                el.label?.contains("close minimized player", ignoreCase = true) == true
+        }
+        return hasMiniWatchBox && !hasCloseButton
+    }
+
     private suspend fun performSafeIndexClick(
         idx: Int,
         expectedLabel: String?,
-        presentedSnap: ScreenSnapshot?
+        presentedSnap: ScreenSnapshot?,
+        presentedEl: CompactElement? = presentedSnap?.compactElements?.getOrNull(idx),
+        hasExplicitLabel: Boolean = false
     ): ActionResult {
         val liveSnap = perceiver.captureScreen()
         val oldPkg = presentedSnap?.packageName
@@ -963,8 +991,22 @@ class LiveToolExecutor(
         }
 
         val liveEl = liveSnap.compactElements.getOrNull(idx)
-        val indexStillMatches = expectedLabel == null || labelsMatchForRebind(liveEl?.label, expectedLabel)
-        if (indexStillMatches && liveEl != null) {
+        val viewIdChanged = expectedLabel == null &&
+            presentedEl?.viewIdShort != null &&
+            liveEl?.viewIdShort != presentedEl.viewIdShort
+        val indexStillMatches = when {
+            expectedLabel != null -> labelsMatchForRebind(liveEl?.label, expectedLabel)
+            viewIdChanged -> false
+            else -> true
+        }
+
+        val accidentalMiniplayerExpand = !hasExplicitLabel &&
+            liveEl?.viewIdShort == "player_overlays" &&
+            liveEl.bounds.top >= 800 &&
+            liveEl.bounds.height in 1..650 &&
+            presentedEl?.viewIdShort != "player_overlays"
+
+        if (indexStillMatches && liveEl != null && !accidentalMiniplayerExpand) {
             val direct = actionPerformer.clickElementByIndex(idx)
             if (direct.success || expectedLabel == null) return direct
         }
@@ -987,6 +1029,35 @@ class LiveToolExecutor(
             val textClick = actionPerformer.clickByText(expectedLabel)
             if (textClick.success) return textClick
             return performVisualLocateAndTap(expectedLabel) ?: textClick
+        }
+
+        if (viewIdChanged) {
+            val targetId = presentedEl.viewIdShort
+            val idMatch = liveSnap.compactElements.firstOrNull { it.viewIdShort == targetId && it.isClickable }
+                ?: liveSnap.compactElements.firstOrNull { it.viewIdShort == targetId }
+            if (idMatch != null) {
+                val rebound = actionPerformer.clickElementByIndex(idMatch.index)
+                if (rebound.success) {
+                    return ActionResult(
+                        success = true,
+                        actionName = "CLICK_REBOUND($idx->${idMatch.index}:#$targetId)",
+                        message = "Dynamic UI shifted #$targetId [$idx]->[${idMatch.index}]; ${rebound.message}"
+                    )
+                }
+            }
+            return ActionResult(
+                success = false,
+                actionName = "CLICK_STALE_INDEX($idx)",
+                message = "Element at [$idx] shifted (#$targetId -> #${liveEl?.viewIdShort}); aborted stale tap and refreshed screen."
+            )
+        }
+
+        if (accidentalMiniplayerExpand) {
+            return ActionResult(
+                success = false,
+                actionName = "CLICK_STALE_INDEX($idx)",
+                message = "Blocked stale tap on YouTube minimised player overlay at [$idx]; dismiss 'Close minimised player' or click by text."
+            )
         }
 
         return actionPerformer.clickElementByIndex(idx)

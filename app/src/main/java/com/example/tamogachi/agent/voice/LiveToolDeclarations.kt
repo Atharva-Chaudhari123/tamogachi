@@ -40,7 +40,7 @@ object LiveToolDeclarations {
             name = TOOL_RUN_PHONE_TASK,
             description = "Launch PetAgent's multi-step autonomous visual UI loop to complete a user's phone task (e.g., 'open Settings and turn on Wi-Fi'). Respects all safety and confirmation gates.",
             properties = mapOf(
-                "goal" to prop("STRING", "Natural-language task goal faithful to the user's request.")
+                "goal" to prop("STRING", "Natural-language task goal faithful to the user's request. Include any switch constraint (e.g., dismiss current video/item and pick a different one).")
             ),
             required = listOf("goal")
         ),
