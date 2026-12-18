@@ -104,6 +104,17 @@ fun AgentSettingsScreen(
     var autoBlindsTimeoutInput by remember(settings.autoBlindsTimeoutSeconds) {
         mutableStateOf(settings.autoBlindsTimeoutSeconds.toString())
     }
+    var lockCompanionEnabled by remember(settings.lockScreenCompanionEnabled) {
+        mutableStateOf(settings.lockScreenCompanionEnabled)
+    }
+    var lockActivityFallback by remember(settings.lockScreenActivityFallbackEnabled) {
+        mutableStateOf(settings.lockScreenActivityFallbackEnabled)
+    }
+    var petSfxEnabled by remember(settings.petSfxEnabled) { mutableStateOf(settings.petSfxEnabled) }
+    var petSfxVolume by remember(settings.petSfxVolume) { mutableFloatStateOf(settings.petSfxVolume) }
+    var lockScreenSoundEnabled by remember(settings.lockScreenSoundEnabled) {
+        mutableStateOf(settings.lockScreenSoundEnabled)
+    }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
     DisposableEffect(lifecycleOwner, context) {
@@ -629,6 +640,27 @@ fun AgentSettingsScreen(
                         )
                     }
 
+                    HorizontalDivider()
+                    Text("Companion", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    SettingToggleRow("Lock Screen Companion", "Show Weeptchi skits on the lock screen.", lockCompanionEnabled) {
+                        lockCompanionEnabled = it
+                    }
+                    if (lockCompanionEnabled) {
+                        SettingToggleRow("Show-when-locked fallback", "Use a transparent Activity on devices where the accessibility overlay is behind Keyguard.", lockActivityFallback) {
+                            lockActivityFallback = it
+                        }
+                    }
+                    SettingToggleRow("Pet Sound Effects", "Play short offline companion cues.", petSfxEnabled) {
+                        petSfxEnabled = it
+                    }
+                    if (petSfxEnabled) {
+                        Text("SFX volume: ${(petSfxVolume * 100).roundToInt()}%")
+                        Slider(value = petSfxVolume, onValueChange = { petSfxVolume = it }, valueRange = 0f..1f)
+                        SettingToggleRow("Lock Screen Sound", "Allow quiet companion cues on the lock screen.", lockScreenSoundEnabled) {
+                            lockScreenSoundEnabled = it
+                        }
+                    }
+
                     OutlinedButton(
                         onClick = {
                             AgentRuntime.clearConversationMemory()
@@ -662,7 +694,12 @@ fun AgentSettingsScreen(
                                 liveAutoReconnect = liveAutoReconnect,
                                 liveScreenShareAutoStart = liveScreenShareAutoStart,
                                 autoBlindsEnabled = autoBlindsEnabled,
-                                autoBlindsTimeoutSeconds = parsedBlindsTimeout
+                                autoBlindsTimeoutSeconds = parsedBlindsTimeout,
+                                lockScreenCompanionEnabled = lockCompanionEnabled,
+                                lockScreenActivityFallbackEnabled = lockActivityFallback,
+                                petSfxEnabled = petSfxEnabled,
+                                petSfxVolume = petSfxVolume,
+                                lockScreenSoundEnabled = lockScreenSoundEnabled
                             )
                             statusBanner = "Settings saved (live=${liveModelNameInput.trim()}, " +
                                 "voice=$liveVoiceName, blinds=${parsedBlindsTimeout}s)."
@@ -749,5 +786,25 @@ fun AgentSettingsScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SettingToggleRow(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }

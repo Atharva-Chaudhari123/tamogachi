@@ -1,5 +1,7 @@
 package com.example.tamogachi.overlay
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
@@ -57,6 +59,7 @@ class FloatingOverlayManager(
     private val loopStateFlow: StateFlow<AgentLoopState>,
     private val voiceStateFlow: StateFlow<VoiceUiState>,
     private val previewOverrideFlow: StateFlow<AvatarExpression?>,
+    private val petAnimationFlow: StateFlow<com.example.tamogachi.avatar.PetAnimationRequest?>,
     private val onStartGoal: (String) -> Unit,
     private val onStopTask: () -> Unit,
     private val onApproveConfirmation: () -> Unit,
@@ -73,7 +76,9 @@ class FloatingOverlayManager(
     private val onEnterBlindsEffect: () -> Unit = {},
     private val onExitBlindsEffect: () -> Unit = {},
     private val onAutoBlindsEntered: () -> Unit = {},
-    private val onIdlePauseLive: () -> Unit = {}
+    private val onIdlePauseLive: () -> Unit = {},
+    private val onIdleQuirkStarted: (com.example.tamogachi.avatar.IdleQuirk) -> Unit = {},
+    private val onTapReaction: (Int) -> Unit = {}
 ) {
     private val windowManager = appContext.getSystemService(WindowManager::class.java)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -90,6 +95,14 @@ class FloatingOverlayManager(
     val sleepingState: StateFlow<Boolean> = isSleeping.asStateFlow()
     private val postTaskHoldActive = MutableStateFlow(false)
     private val confirmationSecondsRemaining = MutableStateFlow<Int?>(null)
+    private val dragVelocityX = MutableStateFlow(0f)
+    private val dragVelocityY = MutableStateFlow(0f)
+    private val edgeSnapPulse = MutableStateFlow(0)
+    private val tapCountPulse = MutableStateFlow(0)
+    private val tapEscalationCount = MutableStateFlow(0)
+    private var lastBlobTapMs: Long = 0L
+    private var lastDragMoveMs: Long = 0L
+    private var dragDecayJob: Job? = null
 
     private var composeView: ComposeView? = null
     private var lifecycleOwner: OverlayLifecycleOwner? = null
@@ -151,8 +164,14 @@ class FloatingOverlayManager(
                 val sleeping by isSleeping.collectAsState()
                 val postHold by postTaskHoldActive.collectAsState()
                 val overrideExpr by previewOverrideFlow.collectAsState()
+                val petAnimation by petAnimationFlow.collectAsState()
                 val remainingSecs by confirmationSecondsRemaining.collectAsState()
                 val menuOpen by blindsMenuOpen.collectAsState()
+                val vx by dragVelocityX.collectAsState()
+                val vy by dragVelocityY.collectAsState()
+                val snapPulse by edgeSnapPulse.collectAsState()
+                val tPulse by tapCountPulse.collectAsState()
+                val tTier by tapEscalationCount.collectAsState()
 
                 val expression = AvatarStateMapper.resolveExpression(
                     loopState = loop,
@@ -174,11 +193,18 @@ class FloatingOverlayManager(
                     panelMode = mode,
                     expression = expression,
                     loopState = loop,
+                    petAnimationRequest = petAnimation,
                     voiceState = voice,
                     petStats = pet,
                     hasMicPermission = AgentRuntime.hasRecordAudioPermission(appContext),
                     confirmationSecondsRemaining = remainingSecs,
                     blindsMenuOpen = menuOpen,
+                    dragVelocityX = vx,
+                    dragVelocityY = vy,
+                    edgeSnapPulse = snapPulse,
+                    tapCountPulse = tPulse,
+                    tapEscalationCount = tTier,
+                    onIdleQuirkStarted = onIdleQuirkStarted,
                     onBlobTap = ::handleBlobTap,
                     onBlobLongPress = ::handleBlobLongPress,
                     onDragStart = ::handleDragStart,
@@ -417,6 +443,17 @@ class FloatingOverlayManager(
 
     private fun handleBlobTap() {
         wakeUp()
+        val now = System.currentTimeMillis()
+        val nextCount = if (now - lastBlobTapMs <= 1_250L) {
+            (tapEscalationCount.value + 1).coerceAtMost(8)
+        } else {
+            1
+        }
+        lastBlobTapMs = now
+        tapEscalationCount.value = nextCount
+        tapCountPulse.value = tapCountPulse.value + 1
+        onTapReaction(nextCount)
+
         val loop = loopStateFlow.value
 
         // If a sensitive action needs explicit physical approval, exit blinds and show approval card.
@@ -475,6 +512,10 @@ class FloatingOverlayManager(
 
     private fun handleDragStart() {
         snapAnimator?.cancel()
+        dragDecayJob?.cancel()
+        dragVelocityX.value = 0f
+        dragVelocityY.value = 0f
+        lastDragMoveMs = System.currentTimeMillis()
         wakeUp()
     }
 
@@ -484,6 +525,21 @@ class FloatingOverlayManager(
         val safe = getSafeDisplayBounds()
         val viewW = view.width.takeIf { it > 0 } ?: dpToPx(BLOB_SIZE_DP)
         val viewH = view.height.takeIf { it > 0 } ?: dpToPx(BLOB_SIZE_DP)
+
+        val now = System.currentTimeMillis()
+        val dtSec = ((now - lastDragMoveMs).coerceIn(8L, 120L)) / 1000f
+        lastDragMoveMs = now
+        val instVx = (dx / dtSec).coerceIn(-1_200f, 1_200f)
+        val instVy = (dy / dtSec).coerceIn(-1_200f, 1_200f)
+        dragVelocityX.value = dragVelocityX.value * 0.45f + instVx * 0.55f
+        dragVelocityY.value = dragVelocityY.value * 0.45f + instVy * 0.55f
+
+        dragDecayJob?.cancel()
+        dragDecayJob = scope.launch {
+            delay(110.milliseconds)
+            dragVelocityX.value = 0f
+            dragVelocityY.value = 0f
+        }
 
         val nextX = (params.x + dx.roundToInt())
             .coerceIn(safe.left, (safe.right - viewW).coerceAtLeast(safe.left))
@@ -498,6 +554,7 @@ class FloatingOverlayManager(
     }
 
     private fun handleDragEnd() {
+        dragDecayJob?.cancel()
         val view = composeView ?: return
         val params = layoutParams ?: return
         val safe = getSafeDisplayBounds()
@@ -522,6 +579,13 @@ class FloatingOverlayManager(
                 collapsedX = curX
                 runCatching { windowManager.updateViewLayout(view, params) }
             }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    dragVelocityX.value = 0f
+                    dragVelocityY.value = 0f
+                    edgeSnapPulse.value = edgeSnapPulse.value + 1
+                }
+            })
             start()
         }
         collapsedY = params.y

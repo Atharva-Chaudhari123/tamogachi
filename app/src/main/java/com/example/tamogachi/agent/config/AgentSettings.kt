@@ -24,6 +24,12 @@ data class AgentSettings(
     val conversationMemoryEnabled: Boolean = true,
     val autoBlindsEnabled: Boolean = true,
     val autoBlindsTimeoutSeconds: Int = DEFAULT_AUTO_BLINDS_TIMEOUT_SECONDS,
+    val lockScreenCompanionEnabled: Boolean = true,
+    val lockScreenActivityFallbackEnabled: Boolean = false,
+    val petSfxEnabled: Boolean = true,
+    val petSfxVolume: Float = DEFAULT_SFX_VOLUME,
+    val lockScreenSoundEnabled: Boolean = true,
+    val lockScreenBedtimeSoundAllowed: Boolean = false,
     val hasApiKey: Boolean = false,
     val hasApprovalPin: Boolean = false
 ) {
@@ -45,6 +51,7 @@ data class AgentSettings(
         const val DEFAULT_SPEECH_SPEED = 1.0f
         const val MIN_SPEECH_SPEED = 0.6f
         const val MAX_SPEECH_SPEED = 1.6f
+        const val DEFAULT_SFX_VOLUME = 0.85f
         const val DEFAULT_RECOGNITION_LANGUAGE = "en-IN"
         val SUPPORTED_LANGUAGES = listOf("en-IN", "en-US", "hi-IN")
     }
@@ -111,7 +118,13 @@ class AgentSettingsRepository(context: Context) {
         liveAutoReconnect: Boolean = currentSettings().liveAutoReconnect,
         liveScreenShareAutoStart: Boolean = currentSettings().liveScreenShareAutoStart,
         autoBlindsEnabled: Boolean = currentSettings().autoBlindsEnabled,
-        autoBlindsTimeoutSeconds: Int = currentSettings().autoBlindsTimeoutSeconds
+        autoBlindsTimeoutSeconds: Int = currentSettings().autoBlindsTimeoutSeconds,
+        lockScreenCompanionEnabled: Boolean = currentSettings().lockScreenCompanionEnabled,
+        lockScreenActivityFallbackEnabled: Boolean = currentSettings().lockScreenActivityFallbackEnabled,
+        petSfxEnabled: Boolean = currentSettings().petSfxEnabled,
+        petSfxVolume: Float = currentSettings().petSfxVolume,
+        lockScreenSoundEnabled: Boolean = currentSettings().lockScreenSoundEnabled,
+        lockScreenBedtimeSoundAllowed: Boolean = currentSettings().lockScreenBedtimeSoundAllowed
     ) {
         val cleanModel = modelName.trim().ifEmpty { AgentSettings.DEFAULT_MODEL_NAME }
         val cleanLiveModel = liveModelName.trim().ifEmpty { AgentSettings.DEFAULT_LIVE_MODEL_NAME }
@@ -130,6 +143,7 @@ class AgentSettingsRepository(context: Context) {
             AgentSettings.MIN_SPEECH_SPEED,
             AgentSettings.MAX_SPEECH_SPEED
         )
+        val cleanSfxVol = petSfxVolume.coerceIn(0f, 1f)
         val cleanLang = recognitionLanguage.takeIf { it in AgentSettings.SUPPORTED_LANGUAGES }
             ?: AgentSettings.DEFAULT_RECOGNITION_LANGUAGE
 
@@ -149,6 +163,12 @@ class AgentSettingsRepository(context: Context) {
             .putBoolean(KEY_CONVERSATION_MEMORY_ENABLED, conversationMemoryEnabled)
             .putBoolean(KEY_AUTO_BLINDS_ENABLED, autoBlindsEnabled)
             .putInt(KEY_AUTO_BLINDS_TIMEOUT_S, cleanBlindsTimeout)
+            .putBoolean(KEY_LOCK_COMPANION_ENABLED, lockScreenCompanionEnabled)
+            .putBoolean(KEY_LOCK_ACTIVITY_FALLBACK, lockScreenActivityFallbackEnabled)
+            .putBoolean(KEY_PET_SFX_ENABLED, petSfxEnabled)
+            .putFloat(KEY_PET_SFX_VOLUME, cleanSfxVol)
+            .putBoolean(KEY_LOCK_SOUND_ENABLED, lockScreenSoundEnabled)
+            .putBoolean(KEY_LOCK_BEDTIME_SOUND_ALLOWED, lockScreenBedtimeSoundAllowed)
             .apply()
 
         refresh()
@@ -215,6 +235,13 @@ class AgentSettingsRepository(context: Context) {
             AgentSettings.MIN_AUTO_BLINDS_TIMEOUT_SECONDS,
             AgentSettings.MAX_AUTO_BLINDS_TIMEOUT_SECONDS
         )
+        val lockCompEnabled = prefs.getBoolean(KEY_LOCK_COMPANION_ENABLED, true)
+        val lockActFallback = prefs.getBoolean(KEY_LOCK_ACTIVITY_FALLBACK, false)
+        val sfxEnabled = prefs.getBoolean(KEY_PET_SFX_ENABLED, true)
+        val sfxVolume = prefs.getFloat(KEY_PET_SFX_VOLUME, AgentSettings.DEFAULT_SFX_VOLUME)
+            .coerceIn(0f, 1f)
+        val lockSoundEnabled = prefs.getBoolean(KEY_LOCK_SOUND_ENABLED, true)
+        val lockBedtimeAllowed = prefs.getBoolean(KEY_LOCK_BEDTIME_SOUND_ALLOWED, false)
         val hasKey = secureKeyStore.hasApiKey()
         val hasPin = secureKeyStore.hasApprovalPin()
 
@@ -234,6 +261,12 @@ class AgentSettingsRepository(context: Context) {
             conversationMemoryEnabled = memoryEnabled,
             autoBlindsEnabled = autoBlinds,
             autoBlindsTimeoutSeconds = blindsTimeout,
+            lockScreenCompanionEnabled = lockCompEnabled,
+            lockScreenActivityFallbackEnabled = lockActFallback,
+            petSfxEnabled = sfxEnabled,
+            petSfxVolume = sfxVolume,
+            lockScreenSoundEnabled = lockSoundEnabled,
+            lockScreenBedtimeSoundAllowed = lockBedtimeAllowed,
             hasApiKey = hasKey,
             hasApprovalPin = hasPin
         )
@@ -256,6 +289,12 @@ class AgentSettingsRepository(context: Context) {
         const val KEY_CONVERSATION_MEMORY_ENABLED = "conversation_memory_enabled"
         const val KEY_AUTO_BLINDS_ENABLED = "auto_blinds_enabled"
         const val KEY_AUTO_BLINDS_TIMEOUT_S = "auto_blinds_timeout_seconds"
+        const val KEY_LOCK_COMPANION_ENABLED = "lock_companion_enabled"
+        const val KEY_LOCK_ACTIVITY_FALLBACK = "lock_activity_fallback"
+        const val KEY_PET_SFX_ENABLED = "pet_sfx_enabled"
+        const val KEY_PET_SFX_VOLUME = "pet_sfx_volume"
+        const val KEY_LOCK_SOUND_ENABLED = "lock_sound_enabled"
+        const val KEY_LOCK_BEDTIME_SOUND_ALLOWED = "lock_bedtime_sound_allowed"
         const val KEY_OVERLAY_X = "overlay_x"
         const val KEY_OVERLAY_Y = "overlay_y"
         const val KEY_OVERLAY_RIGHT = "overlay_snapped_right"

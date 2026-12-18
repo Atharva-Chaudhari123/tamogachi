@@ -113,16 +113,46 @@ object LiveSfxSynthesizer {
 }
 
 /**
- * Low-latency non-blocking player for [LiveSfxSynthesizer] effects.
+ * Short UI cues use preloaded SoundPool clips where available. The existing PCM
+ * synthesizer remains the offline fallback for cues without a bundled clip.
  */
 class PetSoundEffects(
+    context: android.content.Context,
     private val isEnabledProvider: () -> Boolean = { true },
+    private val volumeProvider: () -> Float = { 1f },
     private val onSoundPlaybackStarted: (durationMs: Long) -> Unit = {}
 ) {
+    private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(android.media.AudioManager::class.java)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val soundPool = android.media.SoundPool.Builder()
+        .setMaxStreams(4)
+        .setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+        )
+        .build()
+    private val loadedIds = java.util.concurrent.ConcurrentHashMap<Int, Int>()
+    private val readyIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+
+    init {
+        soundPool.setOnLoadCompleteListener { _, sampleId, status ->
+            if (status == 0) readyIds += sampleId
+        }
+        externalResourceForCue().forEach { (cue, resId) ->
+            loadedIds[cue.ordinal] = soundPool.load(appContext, resId, 1)
+        }
+    }
 
     fun play(effect: LiveSfxSynthesizer.EffectType) {
-        if (!isEnabledProvider()) return
+        if (!isEnabledProvider() || audioManager?.ringerMode == android.media.AudioManager.RINGER_MODE_SILENT) return
+        // Keep the restrained tonal cues: the larger sampled pack did not fit Weeptchi's character.
+        playPcmFallback(effect)
+    }
+
+    private fun playPcmFallback(effect: LiveSfxSynthesizer.EffectType) {
         scope.launch {
             val pcm = LiveSfxSynthesizer.synthesize(effect)
             if (pcm.isEmpty()) return@launch
@@ -130,8 +160,8 @@ class PetSoundEffects(
             onSoundPlaybackStarted(durationMs)
             var track: AudioTrack? = null
             try {
-                val attributes = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                     .build()
                 val format = AudioFormat.Builder()
@@ -139,23 +169,31 @@ class PetSoundEffects(
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
-                track = AudioTrack.Builder()
-                    .setAudioAttributes(attributes)
-                    .setAudioFormat(format)
-                    .setTransferMode(AudioTrack.MODE_STATIC)
-                    .setBufferSizeInBytes(pcm.size)
-                    .build()
+                track = AudioTrack.Builder().setAudioAttributes(attrs).setAudioFormat(format)
+                    .setTransferMode(AudioTrack.MODE_STATIC).setBufferSizeInBytes(pcm.size).build()
+                track.setVolume(volumeProvider().coerceIn(0f, 1f))
                 track.write(pcm, 0, pcm.size)
                 track.play()
                 Thread.sleep(durationMs + 45L)
             } catch (e: Exception) {
-                PetLogger.w("PetSoundEffects playback skipped for ${effect.name}: ${e.message}")
+                PetLogger.w("PetSoundEffects fallback skipped for ${effect.name}: ${e.message}")
             } finally {
-                runCatching {
-                    track?.stop()
-                    track?.release()
-                }
+                runCatching { track?.stop(); track?.release() }
             }
         }
     }
+
+    fun release() {
+        soundPool.release()
+        scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+    }
+
+    private fun externalResourceForCue(): Map<LiveSfxSynthesizer.EffectType, Int> = mapOf(
+        LiveSfxSynthesizer.EffectType.CONNECT to com.example.tamogachi.R.raw.pet_sfx_connect,
+        LiveSfxSynthesizer.EffectType.LISTENING_START to com.example.tamogachi.R.raw.pet_sfx_select,
+        LiveSfxSynthesizer.EffectType.SPEECH_END_CHIRP to com.example.tamogachi.R.raw.pet_sfx_processing,
+        LiveSfxSynthesizer.EffectType.TASK_START to com.example.tamogachi.R.raw.pet_sfx_level_up,
+        LiveSfxSynthesizer.EffectType.BARGE_IN to com.example.tamogachi.R.raw.pet_sfx_notification,
+        LiveSfxSynthesizer.EffectType.ERROR_BOOP to com.example.tamogachi.R.raw.pet_sfx_error
+    )
 }

@@ -47,6 +47,7 @@ class PetNotificationListenerService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null || sbn.packageName == packageName) return
         store.upsert(toCapturedNotification(sbn))
+        _notificationArrivalPulse.value = _notificationArrivalPulse.value + 1
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
@@ -112,6 +113,9 @@ class PetNotificationListenerService : NotificationListenerService() {
 
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+        private val _notificationArrivalPulse = MutableStateFlow(0)
+        val notificationArrivalPulse: StateFlow<Int> = _notificationArrivalPulse.asStateFlow()
 
         fun isEnabledInSystem(context: Context): Boolean {
             if (_isConnected.value && serviceRef.get() != null) return true

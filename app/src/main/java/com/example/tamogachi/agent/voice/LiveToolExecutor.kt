@@ -1,6 +1,7 @@
 package com.example.tamogachi.agent.voice
 
 import com.example.tamogachi.agent.action.ActionPerformer
+import com.example.tamogachi.avatar.PetAnimation
 import com.example.tamogachi.agent.llm.AgentEmotion
 import com.example.tamogachi.agent.llm.LlmDecision
 import com.example.tamogachi.agent.llm.VisualTargetLocateResult
@@ -41,6 +42,7 @@ class LiveToolExecutor(
     private val onEnterBlindsMode: suspend () -> Boolean = { false },
     private val onExitBlindsMode: suspend () -> Boolean = { true },
     private val onEndLiveSession: () -> Unit = {},
+    private val onPlayPetAnimation: (PetAnimation) -> Unit = {},
     private val hasApprovalPin: () -> Boolean = { false },
     private val verifyApprovalPin: (String) -> Boolean = { false },
     private val confirmationTimeoutMsProvider: () -> Long = { 60_000L },
@@ -132,6 +134,25 @@ class LiveToolExecutor(
         ensureBubbleModeIfPhoneAction(call.name)
 
         val resultMap = when (call.name) {
+            LiveToolDeclarations.TOOL_PLAY_PET_ANIMATION -> {
+                val animation = when ((call.args["animation"] as? String)?.lowercase()) {
+                    "dance" -> PetAnimation.DANCE
+                    "search" -> PetAnimation.SEARCH
+                    "fly" -> PetAnimation.FLY
+                    else -> null
+                }
+                if (animation == null) {
+                    errorResult("Unknown animation. Choose dance, search, or fly.")
+                } else {
+                    onPlayPetAnimation(animation)
+                    onLogToolEvent(true, "Live tool play_pet_animation(${animation.name.lowercase()})")
+                    linkedMapOf<String, Any?>(
+                        "success" to true,
+                        "animation" to animation.name.lowercase(),
+                        "message" to "Played the requested Weeptchi animation."
+                    )
+                }
+            }
             LiveToolDeclarations.TOOL_END_LIVE_CONVERSATION -> {
                 clearPendingSensitiveAction("Live session closed.")
                 onEndLiveSession()

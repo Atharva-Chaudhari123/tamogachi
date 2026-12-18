@@ -34,6 +34,7 @@ object LiveToolDeclarations {
     const val TOOL_ENTER_BLINDS_MODE = "enter_blinds_mode"
     const val TOOL_EXIT_BLINDS_MODE = "exit_blinds_mode"
     const val TOOL_GET_PET_STATUS = "get_pet_status"
+    const val TOOL_PLAY_PET_ANIMATION = "play_pet_animation"
     const val TOOL_END_LIVE_CONVERSATION = "end_live_conversation"
     const val TOOL_VERIFY_APPROVAL_PIN = "verify_approval_pin"
     const val TOOL_READ_NOTIFICATIONS = "read_notifications"
@@ -218,6 +219,14 @@ object LiveToolDeclarations {
         declaration(
             name = TOOL_GET_PET_STATUS,
             description = "Read PetAgent's local mood and energy stats plus accessibility and overlay connection state."
+        ),
+        declaration(
+            name = TOOL_PLAY_PET_ANIMATION,
+            description = "Play a brief expressive Weeptchi animation when it fits the conversation. Use dance for explicit dance requests, thanks, or clear happiness; search when beginning a search task; fly for goodbye or when the user asks Weeptchi to go idle. Do not call repeatedly.",
+            properties = mapOf(
+                "animation" to prop("STRING", "One of: dance, search, fly.")
+            ),
+            required = listOf("animation")
         ),
         declaration(
             name = TOOL_END_LIVE_CONVERSATION,

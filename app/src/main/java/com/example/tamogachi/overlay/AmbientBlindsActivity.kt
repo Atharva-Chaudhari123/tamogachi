@@ -63,6 +63,7 @@ class AmbientBlindsActivity : ComponentActivity() {
             val pet by AgentRuntime.petStats.collectAsState()
             val sleeping by AgentRuntime.isOverlaySleeping.collectAsState()
             val overrideExpr by AgentRuntime.previewOverride.collectAsState()
+            val animationRequest by AgentRuntime.petAnimationRequest.collectAsState()
 
             val expression = AvatarStateMapper.resolveExpression(
                 loopState = loop,
@@ -84,6 +85,9 @@ class AmbientBlindsActivity : ComponentActivity() {
                 val renderParams = rememberAvatarRenderParams(
                     expression = expression,
                     petStats = pet,
+                    taskGoal = loop.goal,
+                    taskActive = loop.isRunning,
+                    animationRequest = animationRequest,
                     speechWordPulse = voice.speechWordPulse,
                     speechAudioLevel = voice.speechAudioLevel
                 )

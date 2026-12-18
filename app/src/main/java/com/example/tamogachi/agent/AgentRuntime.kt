@@ -119,6 +119,17 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     private val _previewOverride = MutableStateFlow<AvatarExpression?>(null)
     val previewOverride: StateFlow<AvatarExpression?> = _previewOverride.asStateFlow()
 
+    private val animationRequestCounter = AtomicLong(0L)
+    private val _petAnimationRequest = MutableStateFlow<com.example.tamogachi.avatar.PetAnimationRequest?>(null)
+    val petAnimationRequest: StateFlow<com.example.tamogachi.avatar.PetAnimationRequest?> = _petAnimationRequest.asStateFlow()
+
+    fun playPetAnimation(animation: com.example.tamogachi.avatar.PetAnimation) {
+        _petAnimationRequest.value = com.example.tamogachi.avatar.PetAnimationRequest(
+            animation = animation,
+            requestId = animationRequestCounter.incrementAndGet()
+        )
+    }
+
     private val _voiceState = MutableStateFlow(VoiceUiState())
     val voiceState: StateFlow<VoiceUiState> = _voiceState.asStateFlow()
 
@@ -374,6 +385,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                 loopStateFlow = controller.state,
                 voiceStateFlow = _voiceState.asStateFlow(),
                 previewOverrideFlow = _previewOverride.asStateFlow(),
+                petAnimationFlow = _petAnimationRequest.asStateFlow(),
                 onStartGoal = { goal -> startAutonomousTask(appCtx, goal) },
                 onStopTask = { stopAutonomousTask(appCtx) },
                 onApproveConfirmation = { resolveConfirmation(true) },
@@ -422,7 +434,9 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             )
 
             val soundEffects = PetSoundEffects(
-                isEnabledProvider = { repo.currentSettings().voiceOutputEnabled },
+                context = appCtx,
+                isEnabledProvider = { repo.currentSettings().petSfxEnabled },
+                volumeProvider = { repo.currentSettings().petSfxVolume },
                 onSoundPlaybackStarted = { durationMs ->
                     liveAudioEngine?.notifyLocalSoundPlayed(durationMs)
                 }
@@ -538,6 +552,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
                 onEnterBlindsMode = { enterBlindsMode(appCtx) },
                 onExitBlindsMode = { exitBlindsModeForPhoneAction() },
                 onEndLiveSession = { scheduleGracefulLiveDisconnect(appCtx) },
+                onPlayPetAnimation = ::playPetAnimation,
                 hasApprovalPin = { repo.currentSettings().hasApprovalPin },
                 verifyApprovalPin = { candidate -> repo.verifyApprovalPin(candidate) },
                 confirmationTimeoutMsProvider = { repo.currentSettings().confirmationTimeoutSeconds * 1000L },
@@ -1406,10 +1421,21 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
      * Sends typed chat/commands over the active Gemini Live WebSocket if connected,
      * or falls back cleanly to the offline/REST router when Live voice is idle.
      */
+    private fun maybePlayDirectPetAnimation(text: String) {
+        val lower = text.lowercase()
+        when {
+            listOf("thank you", "thanks", "dance", "i'm happy", "i am happy", "so happy").any(lower::contains) ->
+                playPetAnimation(com.example.tamogachi.avatar.PetAnimation.DANCE)
+            listOf("goodbye", "good bye", "bye", "go idle", "go to idle", "fly away").any(lower::contains) ->
+                playPetAnimation(com.example.tamogachi.avatar.PetAnimation.FLY)
+        }
+    }
+
     fun submitSpokenOrChatText(context: Context, rawText: String) {
         ensureInitialized(context)
         val clean = rawText.trim()
         if (clean.isEmpty()) return
+        if (!_voiceState.value.isLiveSessionActive) maybePlayDirectPetAnimation(clean)
 
         val client = geminiLiveClient
         if (_voiceState.value.isLiveSessionActive && client?.isReady() == true) {
@@ -1855,6 +1881,7 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
     }
 
     private fun handleSpokenTranscript(appCtx: Context, transcript: String) {
+        if (!_voiceState.value.isLiveSessionActive) maybePlayDirectPetAnimation(transcript)
         appendTranscriptMessage(isUser = true, text = transcript, modeLabel = null)
         _voiceState.update { it.copy(lastTranscript = transcript, voiceError = null) }
 
@@ -2174,6 +2201,9 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             return true
         }
 
+        if (com.example.tamogachi.avatar.classifyTaskAction(cleanGoal) == com.example.tamogachi.avatar.AvatarTaskAction.SEARCH) {
+            playPetAnimation(com.example.tamogachi.avatar.PetAnimation.SEARCH)
+        }
         _previewOverride.value = null
         _voiceState.update { it.copy(currentModeLabel = "Task", lastChatEmotion = null) }
         if (repo.currentSettings().liveScreenShareAutoStart &&
@@ -2301,7 +2331,12 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
         liveAutoReconnect: Boolean = settings.value.liveAutoReconnect,
         liveScreenShareAutoStart: Boolean = settings.value.liveScreenShareAutoStart,
         autoBlindsEnabled: Boolean = settings.value.autoBlindsEnabled,
-        autoBlindsTimeoutSeconds: Int = settings.value.autoBlindsTimeoutSeconds
+        autoBlindsTimeoutSeconds: Int = settings.value.autoBlindsTimeoutSeconds,
+        lockScreenCompanionEnabled: Boolean = settings.value.lockScreenCompanionEnabled,
+        lockScreenActivityFallbackEnabled: Boolean = settings.value.lockScreenActivityFallbackEnabled,
+        petSfxEnabled: Boolean = settings.value.petSfxEnabled,
+        petSfxVolume: Float = settings.value.petSfxVolume,
+        lockScreenSoundEnabled: Boolean = settings.value.lockScreenSoundEnabled
     ) {
         settingsRepository?.updateSettings(
             modelName = modelName,
@@ -2318,7 +2353,12 @@ object AgentRuntime : ScreenPerceiver, ActionPerformer {
             liveAutoReconnect = liveAutoReconnect,
             liveScreenShareAutoStart = liveScreenShareAutoStart,
             autoBlindsEnabled = autoBlindsEnabled,
-            autoBlindsTimeoutSeconds = autoBlindsTimeoutSeconds
+            autoBlindsTimeoutSeconds = autoBlindsTimeoutSeconds,
+            lockScreenCompanionEnabled = lockScreenCompanionEnabled,
+            lockScreenActivityFallbackEnabled = lockScreenActivityFallbackEnabled,
+            petSfxEnabled = petSfxEnabled,
+            petSfxVolume = petSfxVolume,
+            lockScreenSoundEnabled = lockScreenSoundEnabled
         )
     }
 

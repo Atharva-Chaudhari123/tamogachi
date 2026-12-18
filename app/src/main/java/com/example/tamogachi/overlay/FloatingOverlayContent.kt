@@ -84,10 +84,17 @@ fun FloatingOverlayContent(
     expression: AvatarExpression,
     loopState: AgentLoopState,
     voiceState: VoiceUiState,
+    petAnimationRequest: com.example.tamogachi.avatar.PetAnimationRequest? = null,
     petStats: PetStats,
     hasMicPermission: Boolean,
     confirmationSecondsRemaining: Int?,
     blindsMenuOpen: Boolean = false,
+    dragVelocityX: Float = 0f,
+    dragVelocityY: Float = 0f,
+    edgeSnapPulse: Int = 0,
+    tapCountPulse: Int = 0,
+    tapEscalationCount: Int = 0,
+    onIdleQuirkStarted: ((com.example.tamogachi.avatar.IdleQuirk) -> Unit)? = null,
     onBlobTap: () -> Unit,
     onBlobLongPress: () -> Unit,
     onDragStart: () -> Unit,
@@ -120,8 +127,17 @@ fun FloatingOverlayContent(
         val renderParams = rememberAvatarRenderParams(
             expression = expression,
             petStats = petStats,
+            taskGoal = loopState.goal,
+            taskActive = loopState.isRunning,
+            animationRequest = petAnimationRequest,
             speechWordPulse = voiceState.speechWordPulse,
-            speechAudioLevel = voiceState.speechAudioLevel
+            speechAudioLevel = voiceState.speechAudioLevel,
+            dragVelocityX = dragVelocityX,
+            dragVelocityY = dragVelocityY,
+            edgeSnapPulse = edgeSnapPulse,
+            tapCountPulse = tapCountPulse,
+            tapEscalationCount = tapEscalationCount,
+            onIdleQuirkStarted = onIdleQuirkStarted
         )
 
         when (panelMode) {
@@ -136,7 +152,7 @@ fun FloatingOverlayContent(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         TamagotchiCharacter(
                             params = renderParams,
-                            modifier = Modifier.size(76.dp)
+                            modifier = Modifier.size(82.dp)
                         )
                         val showBadge = loopState.isRunning ||
                             voiceState.isLiveSessionActive ||
